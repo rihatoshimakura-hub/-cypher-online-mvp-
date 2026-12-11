@@ -1,0 +1,138 @@
+/**
+ * スモークテスト: サーバーを起動し、WebSocket クライアント2つで
+ * ルーム作成→参加→キュー→ビート開始→自動交代→リアクション→手動交代 を検証する。
+ * 実行: npm test
+ * 注意: ブラウザ実機での WebRTC 音声通話はこのテストでは検証できない。
+ */
+import { spawn } from 'node:child_process';
+import WebSocket from 'ws';
+
+const PORT = 34567;
+const base = `http://127.0.0.1:${PORT}`;
+let failures = 0;
+function check(label, cond) {
+  console.log(`${cond ? 'PASS' : 'FAIL'}: ${label}`);
+  if (!cond) failures += 1;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const server = spawn('node', ['server.js'], {
+  cwd: new URL('..', import.meta.url).pathname,
+  env: {
+    ...process.env,
+    PORT: String(PORT),
+    CYPHER_BARS_PER_TURN: '1', // テスト用に1小節で交代
+    BEAT_START_DELAY_MS: '200',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
+
+function makeClient() {
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+  const client = { ws, messages: [], state: null, selfId: null, reactions: [] };
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(raw.toString());
+    client.messages.push(msg);
+    if (msg.type === 'state') client.state = msg.room;
+    if (msg.type === 'joined') client.selfId = msg.selfId;
+    if (msg.type === 'reaction') client.reactions.push(msg);
+  });
+  client.send = (obj) => ws.send(JSON.stringify(obj));
+  client.waitFor = async (pred, timeoutMs = 5000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (pred(client)) return true;
+      await sleep(50);
+    }
+    return false;
+  };
+  return client;
+}
+
+try {
+  // ヘルスチェック
+  let health = null;
+  for (let i = 0; i < 50 && !health; i++) {
+    try {
+      const res = await fetch(`${base}/healthz`);
+      if (res.ok) health = await res.json();
+    } catch { await sleep(100); }
+  }
+  check('ヘルスチェックが ok を返す', Boolean(health && health.ok));
+
+  const indexRes = await fetch(`${base}/`);
+  check('トップページが配信される', indexRes.ok && (await indexRes.text()).includes('CYPHER'));
+
+  // クライアントA: ルーム作成（ホスト）
+  const a = makeClient();
+  await new Promise((r) => a.ws.on('open', r));
+  a.send({ type: 'join', create: true, name: 'ホストMC' });
+  check('Aが入室し状態を受け取る', await a.waitFor((c) => c.selfId && c.state));
+  const code = a.state.code;
+  check('ルームコードが発行される', /^[A-Z0-9]{6}$/.test(code));
+  check('Aがホストである', a.state.hostId === a.selfId);
+
+  // ルーム情報API
+  const info = await (await fetch(`${base}/api/rooms/${code}`)).json();
+  check('ルーム情報APIが存在を返す', info.exists === true && info.participants === 1);
+
+  // クライアントB: 招待コードで参加
+  const b = makeClient();
+  await new Promise((r) => b.ws.on('open', r));
+  b.send({ type: 'join', roomCode: code, name: 'ゲストMC' });
+  check('Bが同じルームに入る', await b.waitFor((c) => c.selfId && c.state && c.state.participants.length === 2));
+  check('A側にも参加者2人が配信される', await a.waitFor((c) => c.state.participants.length === 2));
+
+  // キュー参加
+  a.send({ type: 'queue-join' });
+  b.send({ type: 'queue-join' });
+  check('両者のキューが共有される', await b.waitFor((c) => c.state.queue.length === 2));
+  check('最初のMCがAである', b.state.currentMcId === a.selfId);
+  check('次のMCがBである', b.state.nextMcId === b.selfId);
+
+  // ビート開始（BPM240・1小節=1秒で自動交代を待つ）
+  a.send({ type: 'beat-config', pattern: 'trap', bpm: 240 });
+  await a.waitFor((c) => c.state.beat.pattern === 'trap' && c.state.beat.bpm === 240);
+  a.send({ type: 'beat-start' });
+  check('ビート開始が全員に配信される（未来予約）',
+    await b.waitFor((c) => c.state.beat.playing && c.state.beat.startedAt > Date.now() - 1000));
+
+  // 自動交代: 1小節（1秒）+開始遅延0.2秒で B の番になる
+  check('8小節相当（テストでは1小節）で自動交代する',
+    await b.waitFor((c) => c.state.currentMcId === b.selfId, 4000));
+  check('A側でも交代が見える', await a.waitFor((c) => c.state.currentMcId === b.selfId));
+
+  // リアクション
+  b.send({ type: 'reaction', emoji: '🔥' });
+  check('リアクションが相手に届く', await a.waitFor((c) => c.reactions.some((r) => r.emoji === '🔥')));
+
+  // ホスト権限: B（非ホスト）のビート停止は拒否される
+  b.send({ type: 'beat-stop' });
+  await sleep(300);
+  check('非ホストはビートを止められない', a.state.beat.playing === true);
+
+  // ホストの手動交代とミュート
+  a.send({ type: 'next-mc' });
+  check('ホストの手動交代が効く', await b.waitFor((c) => c.state.currentMcId === a.selfId));
+  a.send({ type: 'mute', targetId: b.selfId, muted: true });
+  check('ホストのミュートが反映される',
+    await b.waitFor((c) => c.state.participants.find((p) => p.id === b.selfId)?.mutedByHost === true));
+
+  // シグナリング中継
+  a.send({ type: 'signal', to: b.selfId, data: { kind: 'offer', sdp: 'dummy' } });
+  check('WebRTCシグナリングが中継される',
+    await b.waitFor((c) => c.messages.some((m) => m.type === 'signal' && m.from === a.selfId)));
+
+  // ビート停止と退室・ホスト移譲
+  a.send({ type: 'beat-stop' });
+  check('ホストがビートを停止できる', await b.waitFor((c) => c.state.beat.playing === false));
+  a.ws.close();
+  check('ホスト退室でBに権限が移る', await b.waitFor((c) => c.state.hostId === b.selfId));
+  b.ws.close();
+} finally {
+  server.kill();
+}
+
+console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
+process.exit(failures === 0 ? 0 : 1);

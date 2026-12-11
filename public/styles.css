@@ -1,0 +1,47 @@
+* { box-sizing: border-box; }
+:root { --bg:#111; --card:#1c1c1e; --text:#f5f5f0; --muted:#a1a1aa; --accent:#ffd60a; --danger:#ff453a; }
+html,body { margin:0; background:var(--bg); color:var(--text); font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; }
+#app { max-width:560px; margin:0 auto; padding:20px 16px 48px; }
+.logo { font-size:44px; letter-spacing:.12em; margin:32px 0 4px; }
+.tagline { color:var(--muted); margin:0 0 24px; }
+.field { display:block; margin:14px 0; }
+.field span { display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }
+input[type=text], select { width:100%; padding:14px; font-size:17px; border-radius:12px; border:1px solid #333; background:var(--card); color:var(--text); }
+input[type=range] { width:100%; }
+button { font-size:16px; padding:12px 16px; border-radius:12px; border:1px solid #333; background:var(--card); color:var(--text); cursor:pointer; }
+button:active { transform:scale(.98); }
+button.primary { background:var(--accent); color:#111; font-weight:700; border-color:var(--accent); }
+button.big { display:block; width:100%; padding:16px; margin:10px 0; font-size:17px; }
+button.ghost { background:transparent; }
+button.small { padding:8px 12px; font-size:14px; }
+.earphone-note { color:var(--muted); font-size:13px; line-height:1.6; }
+.error { color:var(--danger); min-height:1.4em; }
+.room-info { background:var(--card); border-radius:12px; padding:12px 14px; margin-bottom:8px; }
+.room-header { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.room-code-label { font-size:18px; }
+.conn-status { color:var(--muted); font-size:13px; }
+.now-mc { background:var(--card); border-radius:16px; padding:20px; text-align:center; margin:16px 0; }
+.now-mc-label { color:var(--muted); font-size:13px; letter-spacing:.2em; }
+.now-mc-name { font-size:36px; font-weight:800; margin:6px 0; word-break:break-all; }
+.now-mc.me { outline:3px solid var(--accent); }
+.next-mc { color:var(--muted); }
+.mic-state { margin-top:8px; font-weight:700; }
+.mic-state.open { color:var(--accent); }
+.bar-display { text-align:center; margin:12px 0; }
+.bar-count { font-size:20px; font-weight:700; }
+.beat-dots { display:flex; gap:10px; justify-content:center; margin-top:8px; }
+.beat-dots span { width:14px; height:14px; border-radius:50%; background:#333; }
+.beat-dots span.on { background:var(--accent); }
+.reactions { min-height:36px; text-align:center; font-size:28px; }
+.reaction-buttons { display:flex; gap:8px; justify-content:center; margin:8px 0 16px; }
+.reaction-buttons button { font-size:22px; padding:8px 14px; }
+.host-controls { background:var(--card); border-radius:16px; padding:16px; margin:20px 0; }
+.host-controls h2, .section-title { font-size:16px; margin:8px 0 12px; }
+.row { display:flex; gap:10px; }
+.row button { flex:1; }
+.participants { list-style:none; padding:0; margin:0 0 16px; }
+.participants li { display:flex; align-items:center; gap:8px; background:var(--card); border-radius:12px; padding:12px 14px; margin:8px 0; }
+.participants .name { flex:1; word-break:break-all; }
+.badge { font-size:11px; background:#333; border-radius:999px; padding:2px 8px; color:var(--muted); }
+.badge.mc { background:var(--accent); color:#111; font-weight:700; }
+.participants button { padding:6px 10px; font-size:13px; }

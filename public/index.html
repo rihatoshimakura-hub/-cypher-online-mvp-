@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111111">
+<title>CYPHER — オンライン・フリースタイルサイファー</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main id="app">
+  <!-- 参加画面 -->
+  <section id="join-screen" class="screen">
+    <h1 class="logo">CYPHER</h1>
+    <p class="tagline">離れた場所同士で、同じビートに乗って8小節ずつ回そう。</p>
+    <div id="room-info" class="room-info" hidden></div>
+    <label class="field">
+      <span>MC名</span>
+      <input id="name-input" type="text" maxlength="24" placeholder="例: しまくら" autocomplete="nickname">
+    </label>
+    <label class="field" id="code-field">
+      <span>ルームコード（招待された場合）</span>
+      <input id="code-input" type="text" maxlength="12" placeholder="例: ABC234" autocapitalize="characters">
+    </label>
+    <p class="earphone-note">🎧 イヤホン推奨。スピーカーだとビートをマイクが拾ってエコーの原因になります。</p>
+    <button id="join-with-mic" class="primary big">マイクを許可して参加</button>
+    <button id="join-watch" class="ghost big">観覧だけで参加（マイクなし）</button>
+    <button id="create-room" class="ghost big">新しいルームを作る（ホスト）</button>
+    <p id="join-error" class="error" role="alert"></p>
+  </section>
+
+  <!-- サイファー画面 -->
+  <section id="room-screen" class="screen" hidden>
+    <header class="room-header">
+      <div>
+        <div class="room-code-label">ルーム <strong id="room-code"></strong></div>
+        <div id="conn-status" class="conn-status">接続中…</div>
+      </div>
+      <button id="copy-link" class="small">招待リンクをコピー</button>
+    </header>
+
+    <div id="now-mc" class="now-mc">
+      <div class="now-mc-label">今のMC</div>
+      <div id="now-mc-name" class="now-mc-name">—</div>
+      <div id="next-mc" class="next-mc"></div>
+      <div id="mic-state" class="mic-state"></div>
+    </div>
+
+    <div class="bar-display">
+      <div id="bar-count" class="bar-count">小節 — / 8</div>
+      <div id="beat-dots" class="beat-dots"><span></span><span></span><span></span><span></span></div>
+    </div>
+
+    <div id="reactions" class="reactions" aria-live="polite"></div>
+    <div class="reaction-buttons">
+      <button data-emoji="🔥">🔥</button>
+      <button data-emoji="👏">👏</button>
+      <button data-emoji="💯">💯</button>
+      <button data-emoji="🙌">🙌</button>
+      <button data-emoji="😂">😂</button>
+    </div>
+
+    <button id="queue-toggle" class="primary big">キューに入る（次に回る）</button>
+
+    <div id="host-controls" class="host-controls" hidden>
+      <h2>ホスト操作</h2>
+      <div class="row">
+        <button id="beat-toggle" class="primary">ビート開始</button>
+        <button id="next-mc-btn">次のMCへ</button>
+      </div>
+      <label class="field">
+        <span>ビート</span>
+        <select id="beat-pattern">
+          <option value="boom-bap">BOOM BAP</option>
+          <option value="trap">TRAP</option>
+          <option value="lofi">LO-FI CHILL</option>
+          <option value="drill">DRILL</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>BPM <strong id="bpm-value">90</strong></span>
+        <input id="bpm" type="range" min="60" max="180" step="1" value="90">
+      </label>
+    </div>
+
+    <h2 class="section-title">参加者</h2>
+    <ul id="participants" class="participants"></ul>
+
+    <p class="earphone-note">🎧 イヤホン推奨。発話できるのは今のMCだけです（他は自動ミュート）。</p>
+    <button id="leave" class="ghost">退室する</button>
+  </section>
+</main>
+<div id="remote-audios" hidden></div>
+<script src="/beat.js"></script>
+<script src="/voice.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

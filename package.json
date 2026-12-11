@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.23.2"},"description":"フリースタイル・サイファー オンラインMVP（招待リンク参加・リアルタイム音声・8小節交代）","engines":{"node":">=20"},"main":"server.js","name":"cypher-online-mvp","private":true,"scripts":{"start":"node server.js","test":"node test/smoke.mjs"},"type":"commonjs","version":"0.1.0"}

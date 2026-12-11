@@ -1,0 +1,360 @@
+'use strict';
+/**
+ * フリースタイル・サイファー オンラインMVP サーバー
+ *
+ * 役割:
+ *  - 静的ファイル配信（public/）
+ *  - WebSocket でルーム状態の「正本」を管理し、全参加者へ配信
+ *  - WebRTC シグナリング（offer/answer/ICE）の中継
+ * 音声そのものはブラウザ同士の WebRTC メッシュで流れる（サーバーは通らない）。
+ * 将来 Daily / LiveKit へ移行する場合は、シグナリング中継と
+ * クライアント側 public/voice.js を差し替える。ルーム状態管理はそのまま使える。
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { WebSocketServer } = require('ws');
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || '0.0.0.0';
+const MAX_PARTICIPANTS = Number(process.env.MAX_PARTICIPANTS || 12);
+const ROOM_TTL_MS = Number(process.env.ROOM_TTL_MS || 24 * 60 * 60 * 1000);
+const EMPTY_ROOM_TTL_MS = Number(process.env.EMPTY_ROOM_TTL_MS || 30 * 60 * 1000);
+const BARS_PER_TURN = Number(process.env.CYPHER_BARS_PER_TURN || 8);
+const BEAT_START_DELAY_MS = Number(process.env.BEAT_START_DELAY_MS || 2000);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const BEAT_PATTERNS = ['boom-bap', 'trap', 'lofi', 'drill'];
+
+const rooms = new Map(); // code -> room
+
+function newId() { return crypto.randomBytes(8).toString('hex'); }
+function newRoomCode() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // 紛らわしい文字を除外
+  let code;
+  do {
+    code = Array.from(crypto.randomBytes(6), (b) => alphabet[b % alphabet.length]).join('');
+  } while (rooms.has(code));
+  return code;
+}
+function clampBpm(v) {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(200, Math.max(50, n)) : 90;
+}
+function barDurationMs(bpm) { return (4 * 60 * 1000) / bpm; }
+
+function createRoom() {
+  const now = Date.now();
+  const room = {
+    code: newRoomCode(),
+    createdAt: now,
+    expiresAt: now + ROOM_TTL_MS,
+    emptySince: now,
+    hostId: null,
+    participants: new Map(), // id -> {id,name,joinedAt,mutedByHost,ws}
+    queue: [],               // participant ids（入った順）
+    currentMcId: null,
+    turnStartBar: 0,
+    beat: { pattern: 'boom-bap', bpm: 90, playing: false, startedAt: null },
+  };
+  rooms.set(room.code, room);
+  return room;
+}
+
+function currentBar(room, now = Date.now()) {
+  if (!room.beat.playing || !room.beat.startedAt) return 0;
+  const elapsed = now - room.beat.startedAt;
+  if (elapsed < 0) return 0;
+  return Math.floor(elapsed / barDurationMs(room.beat.bpm));
+}
+function nextMcId(room) {
+  if (room.queue.length === 0) return null;
+  const idx = room.queue.indexOf(room.currentMcId);
+  if (idx === -1) return room.queue[0];
+  return room.queue[(idx + 1) % room.queue.length];
+}
+
+function publicState(room) {
+  return {
+    type: 'state',
+    serverTime: Date.now(),
+    room: {
+      code: room.code,
+      expiresAt: room.expiresAt,
+      hostId: room.hostId,
+      maxParticipants: MAX_PARTICIPANTS,
+      barsPerTurn: BARS_PER_TURN,
+      participants: [...room.participants.values()].map((p) => ({
+        id: p.id, name: p.name, joinedAt: p.joinedAt, mutedByHost: p.mutedByHost,
+        isHost: p.id === room.hostId,
+      })),
+      queue: [...room.queue],
+      currentMcId: room.currentMcId,
+      nextMcId: nextMcId(room),
+      turnStartBar: room.turnStartBar,
+      beat: { ...room.beat },
+    },
+  };
+}
+function send(ws, obj) {
+  if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+}
+function broadcast(room, obj) {
+  const text = JSON.stringify(obj);
+  for (const p of room.participants.values()) {
+    if (p.ws.readyState === p.ws.OPEN) p.ws.send(text);
+  }
+}
+function broadcastState(room) { broadcast(room, publicState(room)); }
+
+function advanceMc(room, { resetTurnBar = true } = {}) {
+  const next = nextMcId(room);
+  room.currentMcId = next;
+  if (resetTurnBar) room.turnStartBar = currentBar(room);
+}
+
+/** 8小節経過の自動交代（サーバー権威） */
+function tickRooms() {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    if (!room.beat.playing || room.queue.length === 0) continue;
+    const bar = currentBar(room, now);
+    if (room.currentMcId === null) {
+      room.currentMcId = room.queue[0];
+      room.turnStartBar = bar;
+      broadcastState(room);
+    } else if (bar >= room.turnStartBar + BARS_PER_TURN) {
+      // 遅延で複数ターン分進んでいたら、その分だけ回す
+      const turns = Math.floor((bar - room.turnStartBar) / BARS_PER_TURN);
+      for (let i = 0; i < turns; i++) room.currentMcId = nextMcId(room);
+      room.turnStartBar += turns * BARS_PER_TURN;
+      broadcastState(room);
+    }
+  }
+}
+setInterval(tickRooms, 100).unref();
+
+/** 有効期限切れ・空ルームの掃除 */
+function cleanupRooms() {
+  const now = Date.now();
+  for (const [code, room] of rooms) {
+    const expired = now > room.expiresAt;
+    const emptyTooLong = room.participants.size === 0 &&
+      room.emptySince && now - room.emptySince > EMPTY_ROOM_TTL_MS;
+    if (expired || emptyTooLong) {
+      for (const p of room.participants.values()) {
+        send(p.ws, { type: 'room-closed', reason: expired ? 'expired' : 'empty' });
+        try { p.ws.close(); } catch { /* noop */ }
+      }
+      rooms.delete(code);
+    }
+  }
+}
+setInterval(cleanupRooms, 60 * 1000).unref();
+
+function removeParticipant(room, participantId) {
+  const wasCurrent = room.currentMcId === participantId;
+  const queueIdx = room.queue.indexOf(participantId);
+  let successor = null;
+  if (wasCurrent && room.queue.length > 1 && queueIdx !== -1) {
+    successor = room.queue[(queueIdx + 1) % room.queue.length];
+  }
+  room.participants.delete(participantId);
+  room.queue = room.queue.filter((id) => id !== participantId);
+  if (wasCurrent) {
+    room.currentMcId = successor && successor !== participantId ? successor : (room.queue[0] || null);
+    room.turnStartBar = currentBar(room);
+  }
+  if (room.hostId === participantId) {
+    const rest = [...room.participants.values()].sort((a, b) => a.joinedAt - b.joinedAt);
+    room.hostId = rest.length ? rest[0].id : null;
+    if (rest.length) send(rest[0].ws, { type: 'host-transferred' });
+  }
+  if (room.participants.size === 0) {
+    room.emptySince = Date.now();
+    room.beat.playing = false;
+    room.beat.startedAt = null;
+    room.currentMcId = null;
+  }
+}
+
+// ---------- HTTP ----------
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname === '/healthz' || url.pathname === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, rooms: rooms.size, serverTime: Date.now() }));
+  }
+  const roomMatch = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]{4,12})$/);
+  if (roomMatch) {
+    const room = rooms.get(roomMatch[1].toUpperCase());
+    res.writeHead(room ? 200 : 404, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(room
+      ? { exists: true, code: room.code, participants: room.participants.size, maxParticipants: MAX_PARTICIPANTS, expiresAt: room.expiresAt }
+      : { exists: false }));
+  }
+  const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+  const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
+  fs.readFile(filePath, (err, data) => {
+    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(data);
+  });
+});
+
+// ---------- WebSocket ----------
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
+
+wss.on('connection', (ws) => {
+  let me = null;   // {id, room}
+  const joinTimeout = setTimeout(() => { if (!me) try { ws.close(); } catch {} }, 15000);
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    // 時刻同期（ビート同期のオフセット推定用）
+    if (msg.type === 'ping') {
+      return send(ws, { type: 'pong', t0: msg.t0, serverTime: Date.now() });
+    }
+
+    if (msg.type === 'join') {
+      if (me) return;
+      const name = String(msg.name || '').trim().slice(0, 24) || 'ゲスト';
+      let room;
+      if (msg.create) {
+        room = createRoom();
+      } else {
+        room = rooms.get(String(msg.roomCode || '').trim().toUpperCase());
+        if (!room) return send(ws, { type: 'error', code: 'room-not-found', message: 'ルームが見つかりません。コードを確認してください。' });
+        if (Date.now() > room.expiresAt) return send(ws, { type: 'error', code: 'room-expired', message: 'このルームは有効期限が切れています。' });
+        if (room.participants.size >= MAX_PARTICIPANTS) return send(ws, { type: 'error', code: 'room-full', message: `満員です（最大${MAX_PARTICIPANTS}人）。` });
+      }
+      const participant = { id: newId(), name, joinedAt: Date.now(), mutedByHost: false, ws };
+      room.participants.set(participant.id, participant);
+      room.emptySince = null;
+      if (!room.hostId) room.hostId = participant.id;
+      me = { id: participant.id, room };
+      clearTimeout(joinTimeout);
+      send(ws, { type: 'joined', selfId: participant.id, isHost: room.hostId === participant.id });
+      broadcastState(room);
+      return;
+    }
+
+    if (!me) return;
+    const { room } = me;
+    const isHost = room.hostId === me.id;
+    const hostOnly = () => {
+      if (!isHost) send(ws, { type: 'error', code: 'host-only', message: 'ホストだけが操作できます。' });
+      return isHost;
+    };
+
+    switch (msg.type) {
+      case 'queue-join':
+        if (!room.queue.includes(me.id)) {
+          room.queue.push(me.id);
+          if (!room.currentMcId) { room.currentMcId = me.id; room.turnStartBar = currentBar(room); }
+        }
+        broadcastState(room);
+        break;
+      case 'queue-leave': {
+        const wasCurrent = room.currentMcId === me.id;
+        const idx = room.queue.indexOf(me.id);
+        const successor = wasCurrent && room.queue.length > 1 ? room.queue[(idx + 1) % room.queue.length] : null;
+        room.queue = room.queue.filter((id) => id !== me.id);
+        if (wasCurrent) {
+          room.currentMcId = successor || room.queue[0] || null;
+          room.turnStartBar = currentBar(room);
+        }
+        broadcastState(room);
+        break;
+      }
+      case 'beat-start':
+        if (!hostOnly()) break;
+        room.beat.playing = true;
+        room.beat.startedAt = Date.now() + BEAT_START_DELAY_MS; // 未来に予約して全員で合わせる
+        room.turnStartBar = 0;
+        if (room.queue.length && !room.queue.includes(room.currentMcId)) room.currentMcId = room.queue[0];
+        broadcastState(room);
+        break;
+      case 'beat-stop':
+        if (!hostOnly()) break;
+        room.beat.playing = false;
+        room.beat.startedAt = null;
+        broadcastState(room);
+        break;
+      case 'beat-config': {
+        if (!hostOnly()) break;
+        if (BEAT_PATTERNS.includes(msg.pattern)) room.beat.pattern = msg.pattern;
+        if (msg.bpm !== undefined) room.beat.bpm = clampBpm(msg.bpm);
+        if (room.beat.playing) { // 変更は少し未来の小節頭から全員で再開
+          room.beat.startedAt = Date.now() + BEAT_START_DELAY_MS;
+          room.turnStartBar = 0;
+        }
+        broadcastState(room);
+        break;
+      }
+      case 'next-mc':
+        if (!hostOnly()) break;
+        if (room.queue.length > 1) advanceMc(room);
+        broadcastState(room);
+        break;
+      case 'mute': {
+        if (!hostOnly()) break;
+        const target = room.participants.get(String(msg.targetId || ''));
+        if (target && target.id !== room.hostId) {
+          target.mutedByHost = Boolean(msg.muted);
+          broadcastState(room);
+        }
+        break;
+      }
+      case 'kick': {
+        if (!hostOnly()) break;
+        const target = room.participants.get(String(msg.targetId || ''));
+        if (target && target.id !== room.hostId) {
+          send(target.ws, { type: 'kicked' });
+          removeParticipant(room, target.id);
+          try { target.ws.close(); } catch { /* noop */ }
+          broadcastState(room);
+        }
+        break;
+      }
+      case 'reaction': {
+        const emoji = String(msg.emoji || '').slice(0, 8);
+        if (emoji) broadcast(room, { type: 'reaction', emoji, fromId: me.id });
+        break;
+      }
+      case 'signal': {
+        // WebRTC シグナリング中継（Daily/LiveKit 移行時はここが不要になる）
+        const target = room.participants.get(String(msg.to || ''));
+        if (target) send(target.ws, { type: 'signal', from: me.id, data: msg.data });
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    clearTimeout(joinTimeout);
+    if (me && me.room.participants.has(me.id)) {
+      removeParticipant(me.room, me.id);
+      broadcastState(me.room);
+    }
+  });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`cypher-online-mvp listening on http://${HOST}:${PORT}`);
+});
