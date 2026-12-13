@@ -379,15 +379,12 @@
 
     /**
      * DJスクラッチ（チャープ／ベビースクラッチ系）。
-     * 参考音源は使わず、声サンプルを擦ったような「ウィキウィキ」感を
-     * Web Audio 合成だけで真似る。音程のあるフォルマント成分を主役にし、
-     * 擦る往復ごとにピッチと F1/F2/F3・高域ノイズが連動して上下する。
-     *
-     * フル版（ボタン、約1.7秒）:
-     *   短い往復を約8回（各約0.1秒＋短い切れ目）→ 最後に長めの擦り約0.45秒。
-     * 短縮版（開始・MC交代の自動スクラッチ、1拍ぶん）:
-     *   同じ音色のまま往復回数と最後の擦りを比例して減らす。
-     * すべて master 経由なので録音ミックスにも入る。
+     * 参考音源は使わず、太く低い声サンプルを擦る感じを Web Audio 合成で真似る。
+     * ピッチは約210↔520Hzの往復（以前の560↔1240Hzより約1オクターブ低く）、
+     * クロスフェーダーで切るような鋭いゲート、レコードノイズ
+     * （低域のゴロゴロ＋針擦れ）、往復ごとの強弱・タイミングの揺れを入れる。
+     * フル版（ボタン、約1.7秒）は短い往復約8回→最後にピッチが落ちる擦り、
+     * 短縮版（開始・MC交代、1拍）も同じ音色。すべて master 経由。
      */
     scratchSound(t, dur = BeatEngine.SCRATCH_FULL_DUR) {
       const ctx = this.ctx;
@@ -397,150 +394,140 @@
       const finalDur = full ? 0.45 : total * 0.3;
       const shortSection = total - finalDur;
       const slot = shortSection / strokeCount;
-      // フル版は各ストローク約0.105秒鳴らして短く切る（チャープ感）。
       const strokeDur = full ? Math.min(0.105, slot * 0.75) : slot * 0.78;
 
-      // 針擦れノイズ用バッファは全ストロークで共有する。
+      // ノイズバッファ（針擦れ・レコードノイズ共用）
       const noiseBuffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * total), ctx.sampleRate);
       const noiseData = noiseBuffer.getChannelData(0);
-      for (let i = 0; i < noiseData.length; i++) noiseData[i] = Math.random() * 2 - 1;
+      let brown = 0;
+      for (let i = 0; i < noiseData.length; i++) {
+        const white = Math.random() * 2 - 1;
+        brown = (brown + 0.02 * white) / 1.02; // ブラウンノイズ寄り
+        noiseData[i] = white * 0.7 + brown * 2.2;
+      }
+      // レコードノイズ: 低域のゴロゴロを全体に薄く敷く
+      const rumble = ctx.createBufferSource(); rumble.buffer = noiseBuffer; rumble.loop = true;
+      const rumbleLp = ctx.createBiquadFilter(); rumbleLp.type = 'lowpass'; rumbleLp.frequency.value = 240;
+      const rumbleGain = ctx.createGain();
+      rumbleGain.gain.setValueAtTime(0.001, t);
+      rumbleGain.gain.exponentialRampToValueAtTime(0.05, t + 0.03);
+      rumbleGain.gain.setValueAtTime(0.05, t + total - 0.06);
+      rumbleGain.gain.exponentialRampToValueAtTime(0.001, t + total);
+      rumble.connect(rumbleLp).connect(rumbleGain).connect(this.master);
+      rumble.start(t); rumble.stop(t + total + 0.02);
 
-      // 擦り1回ぶん。forward=true で音程・フォルマントが上がり、
-      // false で下がる。pitchScale で毎回少しだけ表情を変える。
-      const stroke = (start, length, forward, pitchScale, peak) => {
-        const end = start + length;
-        const out = ctx.createGain();
-        // クロスフェーダーで切るような、速い立ち上がり／切り際。
-        out.gain.setValueAtTime(0.001, start);
-        out.gain.exponentialRampToValueAtTime(peak, start + Math.min(0.012, length * 0.18));
-        out.gain.setValueAtTime(peak, Math.max(start, end - Math.min(0.018, length * 0.25)));
-        out.gain.exponentialRampToValueAtTime(0.001, end);
-        out.connect(this.master);
-
-        // 声帯成分: 倍音の多いのこぎり波＋1オクターブ上の矩形波を薄く。
-        // 再生速度が変わるスクラッチらしく、ピッチを大きく往復させる。
-        const low = 560 * pitchScale;
-        const high = 1240 * pitchScale;
-        const osc = ctx.createOscillator();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(forward ? low : high, start);
-        osc.frequency.exponentialRampToValueAtTime(forward ? high : low, end);
-        const osc2 = ctx.createOscillator();
-        osc2.type = 'square';
-        osc2.frequency.setValueAtTime((forward ? low : high) * 2, start);
-        osc2.frequency.exponentialRampToValueAtTime((forward ? high : low) * 2, end);
-        const osc2Gain = ctx.createGain();
-        osc2Gain.gain.value = 0.18;
-        osc2.connect(osc2Gain);
-
-        // 軽い歪みでレコード／ミキサーっぽいざらつきを足す。
-        const shaper = ctx.createWaveShaper();
+      const shaperCurve = () => {
         const curve = new Float32Array(256);
         for (let i = 0; i < curve.length; i++) {
           const x = (i / (curve.length - 1)) * 2 - 1;
-          curve[i] = Math.tanh(2.2 * x);
+          curve[i] = Math.tanh(2.6 * x);
         }
-        shaper.curve = curve;
-        osc.connect(shaper);
-        osc2Gain.connect(shaper);
+        return curve;
+      };
 
-        // 母音フォルマント3段。ピッチと同じ向きに連動して動かすことで、
-        // 単なるノイズではなく「声を擦っている」感じにする。
+      // 擦り1回。forward でピッチ・フォルマント上昇、false で下降。
+      const stroke = (start, length, forward, pitchScale, peak) => {
+        const end = start + length;
+        const out = ctx.createGain();
+        // クロスフェーダー・ゲート: 3msで開き、途中で一度切って、6msで閉じる
+        const g = out.gain;
+        g.setValueAtTime(0.001, start);
+        g.exponentialRampToValueAtTime(peak, start + 0.003);
+        const chop = start + length * 0.55;
+        g.setValueAtTime(peak, chop);
+        g.exponentialRampToValueAtTime(peak * 0.12, chop + 0.004);
+        g.exponentialRampToValueAtTime(peak * 0.85, chop + 0.012);
+        g.setValueAtTime(peak * 0.85, Math.max(chop + 0.012, end - 0.006));
+        g.exponentialRampToValueAtTime(0.001, end);
+        out.connect(this.master);
+
+        // 太く低い声帯: のこぎり波 210↔520Hz ＋1オクターブ下のサインで厚み
+        const low = 210 * pitchScale;
+        const high = 520 * pitchScale;
+        const osc = ctx.createOscillator(); osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(forward ? low : high, start);
+        osc.frequency.exponentialRampToValueAtTime(forward ? high : low, end);
+        const sub = ctx.createOscillator(); sub.type = 'sine';
+        sub.frequency.setValueAtTime((forward ? low : high) / 2, start);
+        sub.frequency.exponentialRampToValueAtTime((forward ? high : low) / 2, end);
+        const subGain = ctx.createGain(); subGain.gain.value = 0.5;
+        sub.connect(subGain);
+        const shaper = ctx.createWaveShaper(); shaper.curve = shaperCurve();
+        osc.connect(shaper); subGain.connect(shaper);
+        // 低めの母音フォルマント3段、ピッチと連動
         const formants = [
-          { low: 650, high: 1120, q: 5, gain: 0.95 },
-          { low: 1750, high: 3350, q: 7, gain: 0.62 },
-          { low: 3150, high: 6400, q: 9, gain: 0.38 },
+          { low: 380, high: 760, q: 5, gain: 1.0 },
+          { low: 950, high: 1900, q: 7, gain: 0.6 },
+          { low: 1800, high: 3400, q: 9, gain: 0.32 },
         ];
         for (const f of formants) {
-          const bp = ctx.createBiquadFilter();
-          bp.type = 'bandpass';
-          bp.Q.value = f.q;
+          const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = f.q;
           bp.frequency.setValueAtTime(forward ? f.low : f.high, start);
           bp.frequency.exponentialRampToValueAtTime(forward ? f.high : f.low, end);
-          const g = ctx.createGain();
-          g.gain.value = f.gain;
-          shaper.connect(bp).connect(g).connect(out);
+          const fg = ctx.createGain(); fg.gain.value = f.gain;
+          shaper.connect(bp).connect(fg).connect(out);
         }
-
-        // 高域の針擦れ（〜12kHz付近まで届く成分）。これも往復に連動。
-        const noise = ctx.createBufferSource();
-        noise.buffer = noiseBuffer;
-        const noiseBp = ctx.createBiquadFilter();
-        noiseBp.type = 'bandpass';
-        noiseBp.Q.value = 1.1;
-        noiseBp.frequency.setValueAtTime(forward ? 4600 : 10800, start);
-        noiseBp.frequency.exponentialRampToValueAtTime(forward ? 10800 : 4600, end);
-        const noiseHp = ctx.createBiquadFilter();
-        noiseHp.type = 'highpass';
-        noiseHp.frequency.value = 3400;
-        const noiseGain = ctx.createGain();
-        noiseGain.gain.value = 0.16;
-        noise.connect(noiseBp).connect(noiseHp).connect(noiseGain).connect(out);
-
+        // 針擦れノイズ（中高域、往復に連動）
+        const noise = ctx.createBufferSource(); noise.buffer = noiseBuffer;
+        const noiseBp = ctx.createBiquadFilter(); noiseBp.type = 'bandpass'; noiseBp.Q.value = 1.0;
+        noiseBp.frequency.setValueAtTime(forward ? 2200 : 5600, start);
+        noiseBp.frequency.exponentialRampToValueAtTime(forward ? 5600 : 2200, end);
+        const noiseGain = ctx.createGain(); noiseGain.gain.value = 0.13;
+        noise.connect(noiseBp).connect(noiseGain).connect(out);
         osc.start(start); osc.stop(end + 0.02);
-        osc2.start(start); osc2.stop(end + 0.02);
+        sub.start(start); sub.stop(end + 0.02);
         noise.start(start); noise.stop(end + 0.02);
       };
 
-      // 短い往復。回ごとに少しだけ音程をずらして機械的な反復を避ける。
-      const pitchPattern = [1, 0.94, 1.06, 0.98, 1.1, 1.0, 1.04, 0.96];
+      // 往復: 音程・強弱・タイミングを少しずつ揺らしてDJの手つき感を出す
+      const pitchPattern = [1, 0.92, 1.05, 0.97, 1.08, 0.99, 1.03, 0.94];
+      const accentPattern = [1, 0.72, 0.92, 0.66, 1.05, 0.75, 0.95, 0.8];
+      const timingPattern = [0, 0.008, -0.006, 0.01, -0.004, 0.007, -0.008, 0.005];
       for (let i = 0; i < strokeCount; i++) {
-        stroke(t + i * slot, strokeDur, i % 2 === 0,
-          pitchPattern[i % pitchPattern.length], 0.17);
+        stroke(t + i * slot + timingPattern[i % timingPattern.length], strokeDur, i % 2 === 0,
+          pitchPattern[i % pitchPattern.length], 0.19 * accentPattern[i % accentPattern.length]);
       }
 
-      // 最後の長めの擦り: 上げてから少し戻す一筆書きで締める。
+      // 最後の擦り: レコードを止める/戻すようにピッチが落ちていく
       const finalStart = t + shortSection;
-      const finalMid = finalStart + finalDur * 0.62;
       const finalEnd = finalStart + finalDur;
       const finalOut = ctx.createGain();
       finalOut.gain.setValueAtTime(0.001, finalStart);
-      finalOut.gain.exponentialRampToValueAtTime(0.18, finalStart + 0.015);
-      finalOut.gain.setValueAtTime(0.18, Math.max(finalStart, finalEnd - 0.05));
+      finalOut.gain.exponentialRampToValueAtTime(0.2, finalStart + 0.004);
+      finalOut.gain.setValueAtTime(0.2, finalStart + finalDur * 0.55);
       finalOut.gain.exponentialRampToValueAtTime(0.001, finalEnd);
       finalOut.connect(this.master);
-
-      const finalOsc = ctx.createOscillator();
-      finalOsc.type = 'sawtooth';
-      finalOsc.frequency.setValueAtTime(540, finalStart);
-      finalOsc.frequency.exponentialRampToValueAtTime(1360, finalMid);
-      finalOsc.frequency.exponentialRampToValueAtTime(740, finalEnd);
-      const finalShaper = ctx.createWaveShaper();
-      const finalCurve = new Float32Array(256);
-      for (let i = 0; i < finalCurve.length; i++) {
-        const x = (i / (finalCurve.length - 1)) * 2 - 1;
-        finalCurve[i] = Math.tanh(2.2 * x);
-      }
-      finalShaper.curve = finalCurve;
-      finalOsc.connect(finalShaper);
+      const finalOsc = ctx.createOscillator(); finalOsc.type = 'sawtooth';
+      finalOsc.frequency.setValueAtTime(500, finalStart);
+      finalOsc.frequency.exponentialRampToValueAtTime(560, finalStart + finalDur * 0.25);
+      finalOsc.frequency.exponentialRampToValueAtTime(140, finalEnd);
+      const finalSub = ctx.createOscillator(); finalSub.type = 'sine';
+      finalSub.frequency.setValueAtTime(250, finalStart);
+      finalSub.frequency.exponentialRampToValueAtTime(70, finalEnd);
+      const finalSubGain = ctx.createGain(); finalSubGain.gain.value = 0.5;
+      finalSub.connect(finalSubGain);
+      const finalShaper = ctx.createWaveShaper(); finalShaper.curve = shaperCurve();
+      finalOsc.connect(finalShaper); finalSubGain.connect(finalShaper);
       const finalFormants = [
-        { low: 620, high: 1180, end: 820, q: 5, gain: 0.95 },
-        { low: 1650, high: 3500, end: 2300, q: 7, gain: 0.62 },
-        { low: 3000, high: 6600, end: 4300, q: 9, gain: 0.38 },
+        { from: 720, to: 300, q: 5, gain: 1.0 },
+        { from: 1800, to: 700, q: 7, gain: 0.6 },
+        { from: 3200, to: 1200, q: 9, gain: 0.32 },
       ];
       for (const f of finalFormants) {
-        const bp = ctx.createBiquadFilter();
-        bp.type = 'bandpass';
-        bp.Q.value = f.q;
-        bp.frequency.setValueAtTime(f.low, finalStart);
-        bp.frequency.exponentialRampToValueAtTime(f.high, finalMid);
-        bp.frequency.exponentialRampToValueAtTime(f.end, finalEnd);
-        const g = ctx.createGain();
-        g.gain.value = f.gain;
-        finalShaper.connect(bp).connect(g).connect(finalOut);
+        const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = f.q;
+        bp.frequency.setValueAtTime(f.from, finalStart);
+        bp.frequency.exponentialRampToValueAtTime(f.to, finalEnd);
+        const fg = ctx.createGain(); fg.gain.value = f.gain;
+        finalShaper.connect(bp).connect(fg).connect(finalOut);
       }
-      const finalNoise = ctx.createBufferSource();
-      finalNoise.buffer = noiseBuffer;
-      const finalNoiseBp = ctx.createBiquadFilter();
-      finalNoiseBp.type = 'bandpass';
-      finalNoiseBp.Q.value = 1.1;
-      finalNoiseBp.frequency.setValueAtTime(4300, finalStart);
-      finalNoiseBp.frequency.exponentialRampToValueAtTime(11200, finalMid);
-      finalNoiseBp.frequency.exponentialRampToValueAtTime(6200, finalEnd);
-      const finalNoiseGain = ctx.createGain();
-      finalNoiseGain.gain.value = 0.15;
+      const finalNoise = ctx.createBufferSource(); finalNoise.buffer = noiseBuffer;
+      const finalNoiseBp = ctx.createBiquadFilter(); finalNoiseBp.type = 'bandpass'; finalNoiseBp.Q.value = 1.0;
+      finalNoiseBp.frequency.setValueAtTime(5400, finalStart);
+      finalNoiseBp.frequency.exponentialRampToValueAtTime(1200, finalEnd);
+      const finalNoiseGain = ctx.createGain(); finalNoiseGain.gain.value = 0.12;
       finalNoise.connect(finalNoiseBp).connect(finalNoiseGain).connect(finalOut);
       finalOsc.start(finalStart); finalOsc.stop(finalEnd + 0.02);
+      finalSub.start(finalStart); finalSub.stop(finalEnd + 0.02);
       finalNoise.start(finalStart); finalNoise.stop(finalEnd + 0.02);
     }
 

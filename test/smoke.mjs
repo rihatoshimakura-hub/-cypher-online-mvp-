@@ -127,17 +127,16 @@ try {
   check('リアクションが相手に届く', await a.waitFor((c) => c.reactions.some((r) => r.emoji === '🔥')));
 
   // 合いの手（ガヤ）: kind 付きで全員に届き、連打はクールダウンで無視される
-  check('合いの手ボタンがある', indexHtml.includes('data-kind="woo"') && indexHtml.includes('フォー！')
-    && indexHtml.includes('data-kind="skrrr"') && indexHtml.includes('data-kind="scratch"')
-    && indexHtml.includes('スクラッチ'));
+  check('合いの手ボタンがある（スクラッチボタンは無し）', indexHtml.includes('data-kind="woo"') && indexHtml.includes('フォー！')
+    && indexHtml.includes('data-kind="skrrr"') && !indexHtml.includes('data-kind="scratch"'));
   check('合いの手は音声合成＋フォルマント合成', beatJs.includes('speechSynthesis') && beatJs.includes('formantVoice'));
   check('スクラッチ音生成がある', beatJs.includes('scratchSound'));
   check('スクラッチはフル版約1.7秒・短い往復8回＋最後の長めの擦り',
     beatJs.includes('SCRATCH_FULL_DUR = 1.7') && beatJs.includes('strokeCount = full ? 8')
     && beatJs.includes('finalDur = full ? 0.45'));
-  check('スクラッチはフォルマント＋高域ノイズの声サンプル風合成',
-    beatJs.includes('母音フォルマント3段') && beatJs.includes('10800')
-    && beatJs.includes('out.connect(this.master)'));
+  check('スクラッチは低く太いフォルマント＋針擦れ・レコードノイズ合成',
+    beatJs.includes('210') && beatJs.includes('520') && beatJs.includes('クロスフェーダー・ゲート')
+    && beatJs.includes('レコードノイズ') && beatJs.includes('out.connect(this.master)'));
   // MC交代スクラッチ: トグルUI・先読み予約・mc-change通知
   const appJs = await (await fetch(`${base}/app.js`)).text();
   check('交代スクラッチのトグルがある', indexHtml.includes('id="auto-scratch-toggle"'));

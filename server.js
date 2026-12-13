@@ -33,7 +33,6 @@ const REACTIONS = {
   gaya: { emoji: '📣', label: 'がやー！' },
   ooh: { emoji: '😮', label: 'おおー！' },
   clap: { emoji: '👏', label: '👏' },
-  scratch: { emoji: '🎧', label: '🎧 スクラッチ' },
 };
 const REACTION_COOLDOWN_MS = 700; // 連打対策（参加者ごと）
 
