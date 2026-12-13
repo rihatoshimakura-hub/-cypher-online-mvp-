@@ -35,14 +35,87 @@
   class BeatEngine {
     constructor() {
       this.ctx = null;
+      this.master = null;      // 全ビート音の出口
+      this.outputEl = null;    // MediaStreamDestination を再生する <audio>
       this.timer = null;
       this.scheduleKey = null;
+      this.lastResumeAt = 0;
     }
+
+    /**
+     * AudioContext と出力経路を用意する。
+     * iOS Safari では ctx.destination 直結だと、マイク許可後（通話用
+     * オーディオセッション）に音が極小・無音になることがあるため、
+     * MediaStreamDestination 経由で <audio> 要素から再生する。
+     * 相手の声（WebRTC）と同じ再生経路になるので聞こえ方が揃う。
+     */
     ensureContext() {
-      if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)();
-      if (this.ctx.state === 'suspended') this.ctx.resume();
+      if (!this.ctx) {
+        this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 1;
+        if (typeof this.ctx.createMediaStreamDestination === 'function') {
+          const dest = this.ctx.createMediaStreamDestination();
+          this.master.connect(dest);
+          const el = document.createElement('audio');
+          el.autoplay = true;
+          el.playsInline = true;
+          el.srcObject = dest.stream;
+          el.style.display = 'none';
+          document.body.appendChild(el);
+          this.outputEl = el;
+        } else {
+          this.master.connect(this.ctx.destination);
+        }
+        // iOS は割り込み（マイク許可・着信等）で state が 'interrupted' になる。
+        // 'suspended' だけでなく running 以外すべてから復帰を試みる。
+        this.ctx.addEventListener('statechange', () => {
+          if (this.ctx.state !== 'running') this.resume();
+        });
+      }
+      this.resume();
       return this.ctx;
     }
+
+    /** running でなければ resume と <audio> 再生を試みる（連打防止に間引く） */
+    resume() {
+      if (!this.ctx) return Promise.resolve();
+      const now = Date.now();
+      if (now - this.lastResumeAt < 300) return Promise.resolve();
+      this.lastResumeAt = now;
+      const jobs = [];
+      if (this.ctx.state !== 'running') jobs.push(this.ctx.resume().catch(() => {}));
+      if (this.outputEl && this.outputEl.paused) jobs.push(this.outputEl.play().catch(() => {}));
+      return Promise.all(jobs);
+    }
+
+    /**
+     * ユーザー操作（タップ）のタイミングで呼ぶアンロック。
+     * resume に加え無音バッファを1回鳴らして iOS の再生許可を確定させる。
+     */
+    unlock() {
+      const ctx = this.ensureContext();
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+        src.connect(this.master);
+        src.start(0);
+      } catch { /* 無音バッファ失敗は致命的ではない */ }
+      return this.resume();
+    }
+
+    /** 切り分け用: 短い確認音（キック→スネア→ハット）を鳴らし、状態を返す */
+    async testTone() {
+      const ctx = this.ensureContext();
+      await this.unlock();
+      const pattern = PATTERNS['boom-bap'];
+      const t = ctx.currentTime + 0.05;
+      this.playStep(pattern, 0, t);          // キック+ハット
+      this.playStep(pattern, 4, t + 0.25);   // スネア+ハット
+      this.playStep(pattern, 8, t + 0.5);    // キック+ハット
+      return ctx.state;
+    }
+
     /**
      * @param {object} beat {pattern,bpm,playing,startedAt} startedAt はサーバー時刻(ms)
      * @param {() => number} serverNow 推定サーバー現在時刻(ms)
@@ -66,10 +139,20 @@
       }
       let nextStepTime = startCtxTime;
       const tick = () => {
-        while (nextStepTime < ctx.currentTime + 0.15) {
+        // 割り込みで止まっていたら定期的に復帰を試みる
+        if (ctx.state !== 'running') this.resume();
+        let guard = 0;
+        while (nextStepTime < ctx.currentTime + 0.15 && guard < 64) {
           if (nextStepTime >= ctx.currentTime - 0.05) this.playStep(pattern, step % 16, nextStepTime);
           nextStepTime += stepSec;
           step += 1;
+          guard += 1;
+        }
+        // 大きく遅れていたら現在ステップへ再合流（無音のまま置いていかれない）
+        if (nextStepTime < ctx.currentTime - stepSec) {
+          const skip = Math.floor((ctx.currentTime - nextStepTime) / stepSec);
+          step += skip;
+          nextStepTime += skip * stepSec;
         }
       };
       tick();
@@ -81,13 +164,14 @@
     }
     playStep(pattern, i, t) {
       const ctx = this.ctx;
+      const out = this.master;
       if (pattern.kick[i]) {
         const osc = ctx.createOscillator(); const gain = ctx.createGain();
         osc.frequency.setValueAtTime(150, t);
         osc.frequency.exponentialRampToValueAtTime(45, t + 0.12);
         gain.gain.setValueAtTime(0.9, t);
         gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
-        osc.connect(gain).connect(ctx.destination); osc.start(t); osc.stop(t + 0.2);
+        osc.connect(gain).connect(out); osc.start(t); osc.stop(t + 0.2);
       }
       if (pattern.snare[i]) this.noise(t, 0.12, 1800, 0.5);
       if (pattern.hat[i]) this.noise(t, 0.04, 7000, i % 4 === 2 ? 0.25 : 0.15);
@@ -97,7 +181,7 @@
         osc.type = 'sine'; osc.frequency.value = bassFreq;
         gain.gain.setValueAtTime(0.55, t);
         gain.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
-        osc.connect(gain).connect(ctx.destination); osc.start(t); osc.stop(t + 0.4);
+        osc.connect(gain).connect(out); osc.start(t); osc.stop(t + 0.4);
       }
     }
     noise(t, dur, filterFreq, volume) {
@@ -108,7 +192,7 @@
       const src = ctx.createBufferSource(); src.buffer = buffer;
       const filter = ctx.createBiquadFilter(); filter.type = 'highpass'; filter.frequency.value = filterFreq;
       const gain = ctx.createGain(); gain.gain.value = volume;
-      src.connect(filter).connect(gain).connect(ctx.destination); src.start(t);
+      src.connect(filter).connect(gain).connect(this.master); src.start(t);
     }
   }
   window.BeatEngine = BeatEngine;

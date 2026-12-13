@@ -47,7 +47,7 @@
     if (!name) return setError('MC名を入力してください。');
     const code = $('code-input').value.trim().toUpperCase();
     if (!create && !code) return setError('ルームコードを入力するか、新しいルームを作ってください。');
-    beatEngine.ensureContext(); // ユーザー操作のタイミングで AudioContext を起こす
+    beatEngine.unlock(); // ユーザー操作のタイミングで AudioContext を起こす
     if (withMic) {
       try {
         localStream = await getMic();
@@ -237,7 +237,7 @@
     catch { prompt('招待リンクをコピーしてください', link); }
     setTimeout(() => { $('copy-link').textContent = '招待リンクをコピー'; }, 2000);
   };
-  $('beat-toggle').onclick = () => send({ type: state && state.beat.playing ? 'beat-stop' : 'beat-start' });
+  $('beat-toggle').onclick = () => { beatEngine.unlock(); send({ type: state && state.beat.playing ? 'beat-stop' : 'beat-start' }); };
   $('next-mc-btn').onclick = () => send({ type: 'next-mc' });
   $('beat-pattern').onchange = (e) => send({ type: 'beat-config', pattern: e.target.value });
   $('bpm').oninput = (e) => { $('bpm-value').textContent = e.target.value; };
@@ -245,8 +245,15 @@
   document.querySelectorAll('.reaction-buttons button').forEach((btn) => {
     btn.onclick = () => send({ type: 'reaction', emoji: btn.dataset.emoji });
   });
-  // iPhoneで止められた相手音声は、画面タップのタイミングで再試行する
-  const retryAudio = () => { if (voice) voice.retryRemoteAudio(); beatEngine.ensureContext(); };
+  // ビート音チェック（切り分け用）: 確認音を鳴らして AudioContext の状態を表示
+  $('beat-check').onclick = async () => {
+    const status = await beatEngine.testTone();
+    $('beat-check-status').textContent = status === 'running'
+      ? '確認音を鳴らしました。聞こえましたか？'
+      : `音声が止まっています（${status}）。画面をタップしてもう一度どうぞ`;
+  };
+  // iPhoneで止められた相手音声・ビートは、画面タップのタイミングで再試行する
+  const retryAudio = () => { if (voice) voice.retryRemoteAudio(); beatEngine.unlock(); };
   document.addEventListener('pointerdown', retryAudio);
   document.addEventListener('touchend', retryAudio);
   $('audio-unlock').onclick = retryAudio;

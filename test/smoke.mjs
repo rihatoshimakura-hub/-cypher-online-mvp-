@@ -62,7 +62,14 @@ try {
   check('ヘルスチェックが ok を返す', Boolean(health && health.ok));
 
   const indexRes = await fetch(`${base}/`);
-  check('トップページが配信される', indexRes.ok && (await indexRes.text()).includes('CYPHER'));
+  const indexHtml = await indexRes.text();
+  check('トップページが配信される', indexRes.ok && indexHtml.includes('CYPHER'));
+  check('ビート音チェックボタンがある', indexHtml.includes('id="beat-check"'));
+
+  // iOS対策: ビートは MediaStreamDestination→<audio> 経由で、interrupted からも復帰する
+  const beatJs = await (await fetch(`${base}/beat.js`)).text();
+  check('ビート出力が<audio>要素経由になっている', beatJs.includes('createMediaStreamDestination'));
+  check('AudioContextのinterrupted復帰処理がある', beatJs.includes("state !== 'running'"));
 
   // クライアントA: ルーム作成（ホスト）
   const a = makeClient();
