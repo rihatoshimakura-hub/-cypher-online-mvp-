@@ -184,6 +184,77 @@
         osc.connect(gain).connect(out); osc.start(t); osc.stop(t + 0.4);
       }
     }
+    /**
+     * 合いの手（ガヤ）の効果音。ビートと同じ master 経由
+     * （MediaStreamDestination→<audio>）で鳴らすので iPhone でも聞こえる。
+     * MC の声を邪魔しないよう音量は控えめ（最大でも 0.3 程度）。
+     */
+    playCheer(kind) {
+      const ctx = this.ensureContext();
+      this.resume();
+      const t = ctx.currentTime + 0.02;
+      switch (kind) {
+        case 'clap': // 拍手: 短いノイズを3連打
+          [0, 0.13, 0.26].forEach((d, i) => this.noiseBurst(t + d, 0.07, 1500, 0.22 - i * 0.03));
+          break;
+        case 'hands': // 歓声風: ノイズのうねり＋上昇シンセ
+          this.noiseBurst(t, 0.5, 900, 0.16, 'bandpass');
+          this.voiceShout(t, 320, 520, 0.45, 0.10);
+          break;
+        case 'gaya': // 「がやー！」風: フォルマントっぽい叫びを2声重ね
+          this.voiceShout(t, 220, 180, 0.38, 0.20);
+          this.voiceShout(t + 0.04, 275, 225, 0.34, 0.14);
+          break;
+        case 'ooh': // 「おおー！」風: 上がっていく合唱
+          [196, 247, 294].forEach((f, i) => this.voiceShout(t + i * 0.03, f, f * 1.5, 0.55, 0.10, 'sine'));
+          break;
+        case 'yeah': // 「yeah!」風: 短く鋭い叫び
+          this.voiceShout(t, 330, 440, 0.22, 0.20);
+          this.noiseBurst(t, 0.08, 2500, 0.08);
+          break;
+        case 'fire':
+        default: // 炎: ノイズの立ち上がり＋短い上昇音
+          this.noiseBurst(t, 0.35, 1200, 0.15, 'bandpass');
+          this.voiceShout(t, 440, 880, 0.25, 0.07, 'triangle');
+          break;
+      }
+    }
+
+    /** 声っぽい叫び: ノコギリ波＋フォルマント風バンドパスで母音っぽくする */
+    voiceShout(t, freqFrom, freqTo, dur, volume, type = 'sawtooth') {
+      const ctx = this.ctx;
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freqFrom, t);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(30, freqTo), t + dur);
+      const formant = ctx.createBiquadFilter();
+      formant.type = 'bandpass';
+      formant.frequency.setValueAtTime(900, t);
+      formant.frequency.exponentialRampToValueAtTime(1400, t + dur);
+      formant.Q.value = 1.2;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.exponentialRampToValueAtTime(volume, t + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(formant).connect(gain).connect(this.master);
+      osc.start(t); osc.stop(t + dur + 0.05);
+    }
+
+    /** 拍手・歓声用のノイズバースト（減衰付き） */
+    noiseBurst(t, dur, filterFreq, volume, filterType = 'highpass') {
+      const ctx = this.ctx;
+      const buffer = ctx.createBuffer(1, Math.max(1, ctx.sampleRate * dur), ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) {
+        const env = Math.min(1, i / (ctx.sampleRate * 0.02)) * (1 - i / data.length);
+        data[i] = (Math.random() * 2 - 1) * env;
+      }
+      const src = ctx.createBufferSource(); src.buffer = buffer;
+      const filter = ctx.createBiquadFilter(); filter.type = filterType; filter.frequency.value = filterFreq;
+      const gain = ctx.createGain(); gain.gain.value = volume;
+      src.connect(filter).connect(gain).connect(this.master); src.start(t);
+    }
+
     noise(t, dur, filterFreq, volume) {
       const ctx = this.ctx;
       const buffer = ctx.createBuffer(1, Math.max(1, ctx.sampleRate * dur), ctx.sampleRate);

@@ -95,7 +95,8 @@
       } else if (msg.type === 'signal') {
         if (voice) voice.handleSignal(msg.from, msg.data);
       } else if (msg.type === 'reaction') {
-        showReaction(msg.emoji);
+        showReaction(msg.label || msg.emoji);
+        if (msg.kind) beatEngine.playCheer(msg.kind); // 全員の端末で合いの手の音を鳴らす
       } else if (msg.type === 'kicked') {
         alert('ホストにより退出させられました。');
         location.href = '/';
@@ -242,8 +243,20 @@
   $('beat-pattern').onchange = (e) => send({ type: 'beat-config', pattern: e.target.value });
   $('bpm').oninput = (e) => { $('bpm-value').textContent = e.target.value; };
   $('bpm').onchange = (e) => send({ type: 'beat-config', bpm: Number(e.target.value) });
+  // 合いの手（ガヤ）: 連打対策にクライアント側でも短いクールダウンを入れる
+  let lastCheerAt = 0;
   document.querySelectorAll('.reaction-buttons button').forEach((btn) => {
-    btn.onclick = () => send({ type: 'reaction', emoji: btn.dataset.emoji });
+    btn.onclick = () => {
+      const now = Date.now();
+      if (now - lastCheerAt < 700) return;
+      lastCheerAt = now;
+      beatEngine.unlock(); // タップのタイミングで音声を起こしておく
+      send({ type: 'reaction', kind: btn.dataset.kind });
+      document.querySelectorAll('.reaction-buttons button').forEach((b) => { b.disabled = true; });
+      setTimeout(() => {
+        document.querySelectorAll('.reaction-buttons button').forEach((b) => { b.disabled = false; });
+      }, 700);
+    };
   });
   // ビート音チェック（切り分け用）: 確認音を鳴らして AudioContext の状態を表示
   $('beat-check').onclick = async () => {

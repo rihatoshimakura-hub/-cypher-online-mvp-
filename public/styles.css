@@ -33,8 +33,10 @@ button.small { padding:8px 12px; font-size:14px; }
 .beat-dots span { width:14px; height:14px; border-radius:50%; background:#333; }
 .beat-dots span.on { background:var(--accent); }
 .reactions { min-height:36px; text-align:center; font-size:28px; }
-.reaction-buttons { display:flex; gap:8px; justify-content:center; margin:8px 0 16px; }
+.reaction-buttons { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin:8px 0 16px; }
 .reaction-buttons button { font-size:22px; padding:8px 14px; }
+.reaction-buttons button.cheer-text { font-size:16px; font-weight:800; }
+.reaction-buttons button:disabled { opacity:.45; }
 .host-controls { background:var(--card); border-radius:16px; padding:16px; margin:20px 0; }
 .host-controls h2, .section-title { font-size:16px; margin:8px 0 12px; }
 .row { display:flex; gap:10px; }

@@ -118,6 +118,18 @@ try {
   b.send({ type: 'reaction', emoji: '🔥' });
   check('リアクションが相手に届く', await a.waitFor((c) => c.reactions.some((r) => r.emoji === '🔥')));
 
+  // 合いの手（ガヤ）: kind 付きで全員に届き、連打はクールダウンで無視される
+  check('合いの手ボタンがある', indexHtml.includes('data-kind="gaya"') && indexHtml.includes('がやー！'));
+  check('合いの手の効果音生成がある', beatJs.includes('playCheer'));
+  await sleep(800); // 直前のリアクションのクールダウン明けを待つ
+  const before = a.reactions.length;
+  b.send({ type: 'reaction', kind: 'gaya' });
+  b.send({ type: 'reaction', kind: 'yeah' }); // 連打 → 無視されるはず
+  check('合いの手が相手に届く', await a.waitFor((c) => c.reactions.some((r) => r.kind === 'gaya' && r.label === 'がやー！')));
+  await sleep(300);
+  check('合いの手の連打はクールダウンで無視される',
+    a.reactions.length === before + 1 && !a.reactions.some((r) => r.kind === 'yeah'));
+
   // ホスト権限: B（非ホスト）のビート停止は拒否される
   b.send({ type: 'beat-stop' });
   await sleep(300);

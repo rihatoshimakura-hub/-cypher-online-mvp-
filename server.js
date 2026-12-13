@@ -25,6 +25,16 @@ const BARS_PER_TURN = Number(process.env.CYPHER_BARS_PER_TURN || 8);
 const BEAT_START_DELAY_MS = Number(process.env.BEAT_START_DELAY_MS || 2000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const BEAT_PATTERNS = ['boom-bap', 'trap', 'lofi', 'drill'];
+// 合いの手（ガヤ）: kind -> 表示。音はクライアント側で kind ごとに生成する
+const REACTIONS = {
+  fire: { emoji: '🔥', label: '🔥' },
+  clap: { emoji: '👏', label: '👏' },
+  hands: { emoji: '🙌', label: '🙌' },
+  gaya: { emoji: '📣', label: 'がやー！' },
+  ooh: { emoji: '😮', label: 'おおー！' },
+  yeah: { emoji: '🎤', label: 'yeah!' },
+};
+const REACTION_COOLDOWN_MS = 700; // 連打対策（参加者ごと）
 
 const rooms = new Map(); // code -> room
 
@@ -331,8 +341,21 @@ wss.on('connection', (ws) => {
         break;
       }
       case 'reaction': {
-        const emoji = String(msg.emoji || '').slice(0, 8);
-        if (emoji) broadcast(room, { type: 'reaction', emoji, fromId: me.id });
+        const now = Date.now();
+        if (now - (me.lastReactionAt || 0) < REACTION_COOLDOWN_MS) break; // 連打は無視
+        const kind = String(msg.kind || '');
+        const preset = REACTIONS[kind];
+        if (preset) {
+          me.lastReactionAt = now;
+          broadcast(room, { type: 'reaction', kind, emoji: preset.emoji, label: preset.label, fromId: me.id });
+        } else {
+          // 旧クライアント互換: 絵文字だけのリアクション
+          const emoji = String(msg.emoji || '').slice(0, 8);
+          if (emoji) {
+            me.lastReactionAt = now;
+            broadcast(room, { type: 'reaction', emoji, label: emoji, fromId: me.id });
+          }
+        }
         break;
       }
       case 'signal': {
