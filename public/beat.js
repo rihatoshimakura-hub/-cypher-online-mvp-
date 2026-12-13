@@ -101,6 +101,7 @@
         src.connect(this.master);
         src.start(0);
       } catch { /* 無音バッファ失敗は致命的ではない */ }
+      this.primeSpeech();
       return this.resume();
     }
 
@@ -185,62 +186,206 @@
       }
     }
     /**
-     * 合いの手（ガヤ）の効果音。ビートと同じ master 経由
-     * （MediaStreamDestination→<audio>）で鳴らすので iPhone でも聞こえる。
-     * MC の声を邪魔しないよう音量は控えめ（最大でも 0.3 程度）。
+     * 合いの手（ガヤ）。機械音ではなく「声」に聞こえるよう、
+     * まず端末内蔵の音声合成（speechSynthesis）で実際に喋らせる。
+     * iOS Safari はユーザー操作なしの発話を止めることがあるため、
+     * unlock() のタップ時に無音発話で許可を取り、発話が始まらなければ
+     * 250ms で打ち切ってフォルマント合成（声帯＋母音フィルタ）に切り替える。
+     * skrrr / スクラッチ / 拍手は音声合成が苦手なので最初から合成音。
+     * 音声合成はビートの master 経路を通らない別経路（端末のメディア音量・
+     * マナーモードの影響を受ける）点に注意。合成音側は master 経由。
      */
+    static CHEER_SPEECH = {
+      woo:  { text: 'Woo!',   lang: 'en-US', pitch: 1.4, rate: 0.9 },
+      yeah: { text: 'Yeah!',  lang: 'en-US', pitch: 1.2, rate: 1.0 },
+      gaya: { text: 'がやー！', lang: 'ja-JP', pitch: 1.3, rate: 1.1 },
+      ooh:  { text: 'おおー！', lang: 'ja-JP', pitch: 1.1, rate: 0.9 },
+    };
+
+    /** タップ時に呼ぶ: 音声合成の許可を無音発話で取っておく */
+    primeSpeech() {
+      if (this.speechPrimed || typeof speechSynthesis === 'undefined') return;
+      this.speechPrimed = true;
+      try {
+        speechSynthesis.getVoices(); // ボイス一覧の読み込みを促す
+        const u = new SpeechSynthesisUtterance(' ');
+        u.volume = 0;
+        speechSynthesis.speak(u);
+      } catch { /* 使えなくてもフォルマント合成で鳴る */ }
+    }
+
+    pickVoice(lang) {
+      try {
+        const voices = speechSynthesis.getVoices() || [];
+        const same = voices.filter((v) => v.lang && v.lang.toLowerCase().startsWith(lang.slice(0, 2)));
+        // 英語は男性っぽい名前のボイスを優先（合いの手らしく）
+        return same.find((v) => /male|david|daniel|alex|fred|aaron|arthur/i.test(v.name))
+          || same.find((v) => v.default) || same[0] || null;
+      } catch { return null; }
+    }
+
+    /** 音声合成で喋らせる。始まらなければ fallback() を呼ぶ */
+    speakCheer(kind, fallback) {
+      const spec = BeatEngine.CHEER_SPEECH[kind];
+      if (!spec || typeof speechSynthesis === 'undefined' || !this.speechPrimed) { fallback(); return; }
+      let started = false;
+      try {
+        speechSynthesis.cancel(); // 前の合いの手が残っていたら止める
+        const u = new SpeechSynthesisUtterance(spec.text);
+        u.lang = spec.lang;
+        u.pitch = spec.pitch;
+        u.rate = spec.rate;
+        u.volume = 0.8; // MC の声を邪魔しない程度
+        const voice = this.pickVoice(spec.lang);
+        if (voice) u.voice = voice;
+        u.onstart = () => { started = true; };
+        u.onerror = () => { if (!started) { started = true; fallback(); } };
+        speechSynthesis.speak(u);
+        setTimeout(() => {
+          if (!started) { started = true; try { speechSynthesis.cancel(); } catch {} fallback(); }
+        }, 250);
+      } catch { fallback(); }
+    }
+
     playCheer(kind) {
       const ctx = this.ensureContext();
       this.resume();
       const t = ctx.currentTime + 0.02;
+      const synth = () => this.synthCheer(kind);
+      if (BeatEngine.CHEER_SPEECH[kind]) this.speakCheer(kind, synth);
+      else synth();
+      void t;
+    }
+
+    /** フォルマント合成による声っぽい合いの手（音声合成の代替・専用音） */
+    synthCheer(kind) {
+      const ctx = this.ensureContext();
+      const t = ctx.currentTime + 0.02;
       switch (kind) {
-        case 'clap': // 拍手: 短いノイズを3連打
+        case 'woo': // 「フォー！」: 高く跳ね上がる母音 u→o
+          this.formantVoice(t, { f0: [420, 760, 620], dur: 0.5, vol: 0.22,
+            vowels: [[320, 800, 2300], [450, 900, 2500]] });
+          this.formantVoice(t + 0.03, { f0: [330, 600, 500], dur: 0.46, vol: 0.13,
+            vowels: [[320, 800, 2300], [450, 900, 2500]] });
+          break;
+        case 'yeah': // 「Yeah!」: e→a の母音遷移で短く鋭く
+          this.formantVoice(t, { f0: [300, 430, 360], dur: 0.32, vol: 0.22,
+            vowels: [[530, 1840, 2480], [730, 1090, 2440]] });
+          this.formantVoice(t + 0.02, { f0: [240, 350, 290], dur: 0.3, vol: 0.12,
+            vowels: [[530, 1840, 2480], [730, 1090, 2440]] });
+          break;
+        case 'skrrr': // 巻き舌: 高速トレモロ（AM）＋フォルマント
+          this.formantVoice(t, { f0: [260, 300, 240], dur: 0.55, vol: 0.22, tremolo: 28,
+            vowels: [[500, 1500, 2500], [400, 1200, 2400]] });
+          this.noiseBurst(t, 0.5, 3500, 0.05);
+          break;
+        case 'gaya': // 「がやー！」: a の母音で2声
+          this.formantVoice(t, { f0: [240, 300, 210], dur: 0.45, vol: 0.2,
+            vowels: [[730, 1090, 2440], [660, 1000, 2400]] });
+          this.formantVoice(t + 0.04, { f0: [300, 370, 260], dur: 0.42, vol: 0.12,
+            vowels: [[730, 1090, 2440], [660, 1000, 2400]] });
+          break;
+        case 'ooh': // 「おおー！」: o の母音で合唱風に上がる
+          [196, 247, 294].forEach((f, i) => this.formantVoice(t + i * 0.03,
+            { f0: [f, f * 1.45, f * 1.35], dur: 0.6, vol: 0.1,
+              vowels: [[450, 900, 2500], [500, 950, 2500]] }));
+          break;
+        case 'scratch': // DJスクラッチ: ノイズ＋バンドパスを高速で上下
+          this.scratchSound(t);
+          break;
+        case 'clap':
+        default: // 拍手: 短いノイズを3連打
           [0, 0.13, 0.26].forEach((d, i) => this.noiseBurst(t + d, 0.07, 1500, 0.22 - i * 0.03));
-          break;
-        case 'hands': // 歓声風: ノイズのうねり＋上昇シンセ
-          this.noiseBurst(t, 0.5, 900, 0.16, 'bandpass');
-          this.voiceShout(t, 320, 520, 0.45, 0.10);
-          break;
-        case 'gaya': // 「がやー！」風: フォルマントっぽい叫びを2声重ね
-          this.voiceShout(t, 220, 180, 0.38, 0.20);
-          this.voiceShout(t + 0.04, 275, 225, 0.34, 0.14);
-          break;
-        case 'ooh': // 「おおー！」風: 上がっていく合唱
-          [196, 247, 294].forEach((f, i) => this.voiceShout(t + i * 0.03, f, f * 1.5, 0.55, 0.10, 'sine'));
-          break;
-        case 'yeah': // 「yeah!」風: 短く鋭い叫び
-          this.voiceShout(t, 330, 440, 0.22, 0.20);
-          this.noiseBurst(t, 0.08, 2500, 0.08);
-          break;
-        case 'fire':
-        default: // 炎: ノイズの立ち上がり＋短い上昇音
-          this.noiseBurst(t, 0.35, 1200, 0.15, 'bandpass');
-          this.voiceShout(t, 440, 880, 0.25, 0.07, 'triangle');
           break;
       }
     }
 
-    /** 声っぽい叫び: ノコギリ波＋フォルマント風バンドパスで母音っぽくする */
-    voiceShout(t, freqFrom, freqTo, dur, volume, type = 'sawtooth') {
+    /**
+     * 声帯モデル: のこぎり波（倍音豊富）＋ビブラートを、
+     * 母音のフォルマント（F1/F2/F3 のバンドパス3段）へ通し、
+     * 息ノイズを薄く混ぜる。f0 は [開始, ピーク, 終了] のピッチ推移、
+     * vowels は [開始母音, 終了母音] のフォルマント周波数遷移。
+     */
+    formantVoice(t, { f0, dur, vol, vowels, tremolo = 0 }) {
       const ctx = this.ctx;
       const osc = ctx.createOscillator();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freqFrom, t);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(30, freqTo), t + dur);
-      const formant = ctx.createBiquadFilter();
-      formant.type = 'bandpass';
-      formant.frequency.setValueAtTime(900, t);
-      formant.frequency.exponentialRampToValueAtTime(1400, t + dur);
-      formant.Q.value = 1.2;
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.001, t);
-      gain.gain.exponentialRampToValueAtTime(volume, t + 0.04);
-      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      osc.connect(formant).connect(gain).connect(this.master);
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(f0[0], t);
+      osc.frequency.exponentialRampToValueAtTime(f0[1], t + dur * 0.35);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, f0[2]), t + dur);
+      // ビブラート（声の震え）
+      const vib = ctx.createOscillator();
+      vib.frequency.value = 5.5;
+      const vibGain = ctx.createGain();
+      vibGain.gain.setValueAtTime(0, t);
+      vibGain.gain.linearRampToValueAtTime(f0[1] * 0.02, t + dur * 0.6);
+      vib.connect(vibGain).connect(osc.frequency);
+      vib.start(t); vib.stop(t + dur + 0.05);
+      // 声の張り（ローパスで高域の機械っぽさを削る）
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass'; lp.frequency.value = 3800;
+      const amp = ctx.createGain();
+      amp.gain.setValueAtTime(0.001, t);
+      amp.gain.exponentialRampToValueAtTime(vol, t + 0.05);
+      amp.gain.setValueAtTime(vol, t + dur * 0.7);
+      amp.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      let head = amp;
+      if (tremolo) { // 巻き舌用トレモロ（AM変調）
+        const am = ctx.createGain(); am.gain.value = 0.55;
+        const lfo = ctx.createOscillator();
+        lfo.type = 'square'; lfo.frequency.value = tremolo;
+        const lfoGain = ctx.createGain(); lfoGain.gain.value = 0.45;
+        lfo.connect(lfoGain).connect(am.gain);
+        lfo.start(t); lfo.stop(t + dur + 0.05);
+        amp.connect(am); head = am;
+      }
+      head.connect(this.master);
+      // フォルマント3段を並列に
+      const gains = [1, 0.55, 0.22];
+      for (let i = 0; i < 3; i++) {
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass'; bp.Q.value = i === 0 ? 4 : 7;
+        bp.frequency.setValueAtTime(vowels[0][i], t);
+        bp.frequency.exponentialRampToValueAtTime(vowels[1][i], t + dur);
+        const g = ctx.createGain(); g.gain.value = gains[i];
+        osc.connect(bp).connect(g).connect(lp);
+      }
+      lp.connect(amp);
       osc.start(t); osc.stop(t + dur + 0.05);
+      // 息のノイズを薄く
+      this.noiseBurst(t, dur * 0.8, 4000, vol * 0.12);
     }
 
-    /** 拍手・歓声用のノイズバースト（減衰付き） */
+    /** DJスクラッチ: レコードを擦る「キュッキュッ」 */
+    scratchSound(t) {
+      const ctx = this.ctx;
+      const dur = 0.7;
+      // 擦る音の本体: ノイズをバンドパスで絞り、周波数を往復させる
+      const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      const src = ctx.createBufferSource(); src.buffer = buffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.Q.value = 6;
+      // 前後2往復半ぶん、速く上下（キュッキュッキュッ）
+      const sweeps = [[500, 2600], [2600, 600], [600, 2800], [2800, 700], [700, 2000]];
+      const seg = dur / sweeps.length;
+      sweeps.forEach(([from, to], i) => {
+        bp.frequency.setValueAtTime(from, t + i * seg);
+        bp.frequency.exponentialRampToValueAtTime(to, t + (i + 1) * seg);
+      });
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.exponentialRampToValueAtTime(0.2, t + 0.03);
+      gain.gain.setValueAtTime(0.2, t + dur - 0.08);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(bp).connect(gain).connect(this.master);
+      src.start(t); src.stop(t + dur + 0.02);
+      // 針の擦れ感を足す高域ノイズ
+      this.noiseBurst(t, dur * 0.9, 6000, 0.04);
+    }
+
+    /** 拍手・息用のノイズバースト（減衰付き） */
     noiseBurst(t, dur, filterFreq, volume, filterType = 'highpass') {
       const ctx = this.ctx;
       const buffer = ctx.createBuffer(1, Math.max(1, ctx.sampleRate * dur), ctx.sampleRate);

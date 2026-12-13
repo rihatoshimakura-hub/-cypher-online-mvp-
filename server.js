@@ -27,12 +27,13 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const BEAT_PATTERNS = ['boom-bap', 'trap', 'lofi', 'drill'];
 // 合いの手（ガヤ）: kind -> 表示。音はクライアント側で kind ごとに生成する
 const REACTIONS = {
-  fire: { emoji: '🔥', label: '🔥' },
-  clap: { emoji: '👏', label: '👏' },
-  hands: { emoji: '🙌', label: '🙌' },
+  woo: { emoji: '🙌', label: 'フォー！' },
+  yeah: { emoji: '🎤', label: 'Yeah!' },
+  skrrr: { emoji: '💨', label: 'skrrr' },
   gaya: { emoji: '📣', label: 'がやー！' },
   ooh: { emoji: '😮', label: 'おおー！' },
-  yeah: { emoji: '🎤', label: 'yeah!' },
+  clap: { emoji: '👏', label: '👏' },
+  scratch: { emoji: '🎧', label: '🎧 スクラッチ' },
 };
 const REACTION_COOLDOWN_MS = 700; // 連打対策（参加者ごと）
 

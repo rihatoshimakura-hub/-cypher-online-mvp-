@@ -119,8 +119,11 @@ try {
   check('リアクションが相手に届く', await a.waitFor((c) => c.reactions.some((r) => r.emoji === '🔥')));
 
   // 合いの手（ガヤ）: kind 付きで全員に届き、連打はクールダウンで無視される
-  check('合いの手ボタンがある', indexHtml.includes('data-kind="gaya"') && indexHtml.includes('がやー！'));
-  check('合いの手の効果音生成がある', beatJs.includes('playCheer'));
+  check('合いの手ボタンがある', indexHtml.includes('data-kind="woo"') && indexHtml.includes('フォー！')
+    && indexHtml.includes('data-kind="skrrr"') && indexHtml.includes('data-kind="scratch"')
+    && indexHtml.includes('スクラッチ'));
+  check('合いの手は音声合成＋フォルマント合成', beatJs.includes('speechSynthesis') && beatJs.includes('formantVoice'));
+  check('スクラッチ音生成がある', beatJs.includes('scratchSound'));
   await sleep(800); // 直前のリアクションのクールダウン明けを待つ
   const before = a.reactions.length;
   b.send({ type: 'reaction', kind: 'gaya' });
