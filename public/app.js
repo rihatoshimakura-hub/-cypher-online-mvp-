@@ -22,12 +22,34 @@
   let customBeatBusy = false;
   let customBeatSelectedFile = null;
   let customBeatUploadedKey = null; // アップロード済みファイルの識別子（再送防止）
+  let customBeatLoadState = null; // {status:'loading'|'ready'|'error', id} 自分の端末での読み込み状態
   // MC交代スクラッチの先読み予約（自動交代用）
   let scratchTimer = null;
   let scratchScheduleKey = null;
   let lastScratchPlayedAt = 0; // 二重再生防止（先読みとサーバー通知の重なり）
 
   const serverNow = () => Date.now() + serverOffsetMs;
+
+  // 自分のビートの読み込み状態（読み込み中／失敗）を画面に出す。
+  // 無音のまま始まって「聞こえない」とならないための表示。
+  beatEngine.onCustomStatus = (status, id) => {
+    customBeatLoadState = { status, id };
+    if (!state || !state.beat.custom || state.beat.custom.id !== id) return;
+    if (status === 'loading') {
+      $('beat-source-label').textContent = '🎧 ビートを読み込んでいます…';
+      if (!customBeatBusy) $('custom-beat-status').textContent = 'ビートを読み込んでいます…';
+    } else if (status === 'error') {
+      $('beat-source-label').textContent =
+        '⚠ ビートの読み込みに失敗しました。画面をタップするか、もう一度「このビートで開始」を押してください';
+      if (!customBeatBusy) {
+        $('custom-beat-status').textContent =
+          'ビートの読み込みに失敗しました。もう一度「このビートで開始」を押すか、別のファイルで試してください。';
+      }
+    } else if (status === 'ready' && state.beat.pattern === 'custom') {
+      $('beat-source-label').textContent =
+        `🎧 自分のビート: ${state.beat.custom.name}（BPM ${state.beat.bpm}）`;
+    }
+  };
 
   if (inviteCode) {
     $('code-input').value = inviteCode;
@@ -426,8 +448,18 @@
     // 今鳴っている（鳴る予定の）ビート表示＋カスタムビートの事前読み込み。
     // 開始前に全員がダウンロード＋デコードしておくと、頭で揃って鳴りやすい
     const beatLabels = { 'boom-bap': 'BOOM BAP', trap: 'TRAP', lofi: 'LO-FI CHILL', drill: 'DRILL' };
-    if (state.beat.pattern === 'custom' && state.beat.custom) {
+    const loadState = (customBeatLoadState && state.beat.custom
+      && customBeatLoadState.id === state.beat.custom.id) ? customBeatLoadState.status : null;
+    if (state.beat.pattern === 'custom' && state.beat.custom && loadState === 'loading') {
+      $('beat-source-label').textContent = '🎧 ビートを読み込んでいます…（読み込めたら途中から合流します）';
+    } else if (state.beat.pattern === 'custom' && state.beat.custom && loadState === 'error') {
+      $('beat-source-label').textContent =
+        '⚠ ビートの読み込みに失敗しました。画面をタップするか、もう一度「このビートで開始」を押してください';
+    } else if (state.beat.pattern === 'custom' && state.beat.custom) {
       $('beat-source-label').textContent = `🎧 自分のビート: ${state.beat.custom.name}（BPM ${state.beat.bpm}）`;
+    } else if (state.beat.custom && loadState === 'loading') {
+      $('beat-source-label').textContent =
+        `ビート: ${beatLabels[state.beat.pattern] || state.beat.pattern}（自分のビートを読み込んでいます…）`;
     } else if (state.beat.custom) {
       $('beat-source-label').textContent =
         `ビート: ${beatLabels[state.beat.pattern] || state.beat.pattern}（自分のビート「${state.beat.custom.name}」も入っています）`;
@@ -436,11 +468,16 @@
     }
     if (state.beat.custom && beatEngine.customBeatId !== state.beat.custom.id
       && beatEngine.customLoadingId !== state.beat.custom.id) {
-      beatEngine.loadCustomBeat(state.beat.custom.url, state.beat.custom.id).catch(() => {
-        if (state.beat.pattern === 'custom') {
-          $('beat-source-label').textContent = '⚠ 自分のビートを読み込めませんでした。画面をタップするか、再読み込みしてください';
+      const customId = state.beat.custom.id;
+      beatEngine.loadCustomBeat(state.beat.custom.url, customId).then(() => {
+        // 事前読み込みが終わった時点で既に再生中なら、途中位置から合流させる。
+        // （これが無いと、読み込み失敗→再試行成功のときに無音のままになる）
+        if (state && state.beat.playing && state.beat.pattern === 'custom'
+          && state.beat.custom && state.beat.custom.id === customId) {
+          beatEngine.scheduleKey = null;
+          beatEngine.sync(state.beat, serverNow);
         }
-      });
+      }).catch(() => { /* 失敗表示は onCustomStatus 側で行う */ });
     }
 
     const ul = $('participants');
@@ -705,13 +742,30 @@
    */
   const CUSTOM_BEAT_MAX_BYTES = 20 * 1024 * 1024;
   const CUSTOM_BEAT_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.flac', '.webm'];
+  // iOSのファイル選択では名前から拡張子が取れない／形式が想定と違うことがあるため、
+  // file.type からも拡張子を補う（最終判定はサーバーのマジックバイト検証）
+  const CUSTOM_BEAT_TYPE_EXTS = {
+    'audio/mpeg': '.mp3', 'audio/mp3': '.mp3', 'audio/x-mpeg': '.mp3',
+    'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/wave': '.wav',
+    'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/m4a': '.m4a',
+    'audio/aac': '.aac', 'audio/x-aac': '.aac',
+    'audio/ogg': '.ogg', 'audio/flac': '.flac', 'audio/x-flac': '.flac',
+    'audio/webm': '.webm',
+  };
+  function customBeatFileExt(file) {
+    const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+    if (CUSTOM_BEAT_EXTS.includes(ext)) return ext;
+    return CUSTOM_BEAT_TYPE_EXTS[String(file.type || '').toLowerCase()] || ext;
+  }
   function customBeatFileKey(file) { return `${file.name}:${file.size}:${file.lastModified}`; }
   function uploadCustomBeat(file) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/rooms/${encodeURIComponent(state.code)}/custom-beat`);
       xhr.setRequestHeader('X-Host-Token', hostToken || '');
-      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      const ext = customBeatFileExt(file);
+      const uploadName = file.name.toLowerCase().endsWith(ext) ? file.name : file.name + ext;
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(uploadName));
       if (file.type) xhr.setRequestHeader('Content-Type', file.type);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
@@ -733,7 +787,7 @@
     const file = e.target.files && e.target.files[0];
     customBeatSelectedFile = file || null;
     if (!file) return;
-    const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+    const ext = customBeatFileExt(file);
     if (!CUSTOM_BEAT_EXTS.includes(ext)) {
       $('custom-beat-status').textContent = '対応形式は mp3 / wav / m4a / aac / ogg / flac / webm です。';
       customBeatSelectedFile = null;
@@ -764,10 +818,29 @@
     customBeatBusy = true;
     $('custom-beat-start').disabled = true;
     try {
+      let custom = state.beat.custom;
       if (file && !alreadyUploaded) {
         $('custom-beat-status').textContent = 'アップロード中… 0%';
-        await uploadCustomBeat(file);
+        const uploaded = await uploadCustomBeat(file);
         customBeatUploadedKey = customBeatFileKey(file);
+        custom = uploaded.custom || custom;
+      }
+      // 開始を送る前に、まず自分の端末でダウンロード＋デコードできるか確かめる。
+      // ここで失敗したら無音で始めず、失敗を表示して止める。
+      // 他の参加者は開始までの猶予＋途中合流で追いつく。
+      if (custom && custom.url && custom.id) {
+        $('custom-beat-status').textContent = 'ビートを読み込んでいます…';
+        try {
+          await Promise.race([
+            beatEngine.loadCustomBeat(custom.url, custom.id),
+            new Promise((_, reject) => setTimeout(
+              () => reject(new Error('読み込みに時間がかかっています。通信を確認してもう一度押してください。')), 30000)),
+          ]);
+        } catch (err) {
+          $('custom-beat-status').textContent =
+            `ビートの読み込みに失敗しました。${err && err.message ? err.message : ''} もう一度「このビートで開始」を押すか、別のファイルで試してください。`;
+          return;
+        }
       }
       $('custom-beat-status').textContent = '全員に配っています。まもなく始まります…';
       send({ type: 'custom-beat-start', bpm });

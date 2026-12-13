@@ -39,7 +39,7 @@ const CUSTOM_BEAT_MAX_BYTES = Number(process.env.CUSTOM_BEAT_MAX_BYTES || 20 * 1
 const CUSTOM_BEAT_START_DELAY_MS = Number(process.env.CUSTOM_BEAT_START_DELAY_MS || 4000);
 // 許可する音声形式（拡張子 -> Content-Type候補）。中身はマジックバイトでも検証する
 const CUSTOM_BEAT_TYPES = {
-  '.mp3': ['audio/mpeg', 'audio/mp3'],
+  '.mp3': ['audio/mpeg', 'audio/mp3', 'audio/x-mpeg', 'audio/x-mp3'],
   '.wav': ['audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave'],
   '.m4a': ['audio/mp4', 'audio/x-m4a', 'audio/m4a'],
   '.aac': ['audio/aac', 'audio/x-aac'],
@@ -303,18 +303,22 @@ function handleCustomBeatUpload(req, res, code) {
 
   let rawName = '';
   try { rawName = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { rawName = ''; }
-  const name = path.basename(rawName).replace(/[ -]/g, '').slice(0, 100) || 'custom-beat';
-  const ext = path.extname(name).toLowerCase();
-  const allowedTypes = CUSTOM_BEAT_TYPES[ext];
+  let name = path.basename(rawName).replace(/[ -]/g, '').slice(0, 100) || 'custom-beat';
+  let ext = path.extname(name).toLowerCase();
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (!CUSTOM_BEAT_TYPES[ext]) {
+    // 拡張子が取れない場合はContent-Typeから補う（iOSのファイル選択対策）
+    const byType = Object.keys(CUSTOM_BEAT_TYPES)
+      .find((e) => CUSTOM_BEAT_TYPES[e].includes(contentType));
+    if (byType) { ext = byType; name += ext; }
+  }
+  const allowedTypes = CUSTOM_BEAT_TYPES[ext];
   if (!allowedTypes) {
     return jsonError(res, 415, 'bad-type', '対応形式は mp3 / wav / m4a / aac / ogg / flac / webm です。');
   }
-  // ブラウザが形式を付けられない場合（application/octet-stream等）は
-  // マジックバイト検証に委ね、明らかな不一致だけ弾く
-  if (contentType && contentType !== 'application/octet-stream' && !allowedTypes.includes(contentType)) {
-    return jsonError(res, 415, 'bad-type', 'ファイル形式が拡張子と一致しません。');
-  }
+  // Content-Typeは端末・ブラウザで食い違うことがある（iOSでaudio/x-mpegや
+  // video/mp4等になる）ため、ここでは弾かず、受信後の中身（マジックバイト）
+  // 検証を正とする。中身が音声でなければそちらで拒否される。
   const declared = Number(req.headers['content-length'] || 0);
   if (declared > CUSTOM_BEAT_MAX_BYTES) {
     return jsonError(res, 413, 'too-large', `ファイルが大きすぎます（上限${Math.round(CUSTOM_BEAT_MAX_BYTES / 1024 / 1024)}MB）。`);

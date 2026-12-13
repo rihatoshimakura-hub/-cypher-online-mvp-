@@ -240,6 +240,11 @@ try {
     beatJs.includes('loadCustomBeat') && beatJs.includes('decodeAudioData')
     && beatJs.includes('src.loop = true') && beatJs.includes('syncCustomBeat')
     && appJs.includes('uploadCustomBeat') && appJs.includes('custom-beat-start'));
+  check('読み込み中・失敗が表示され、失敗時はID3除去で再試行する（無音で始めない）',
+    beatJs.includes('stripId3v2') && beatJs.includes('decodeAudioDataCompat')
+    && beatJs.includes('onCustomStatus') && beatJs.includes('customRetryCount')
+    && appJs.includes('ビートを読み込んでいます') && appJs.includes('読み込みに失敗しました')
+    && appJs.includes('途中位置から合流'));
   check('機能フラグがstateで共有される（有料化の土台）',
     b.state.features && b.state.features.customBeat === true);
   check('ホストにだけアップロード用トークンが渡る', Boolean(a.hostToken) && !b.hostToken);
@@ -272,6 +277,13 @@ try {
   check('中身が音声でないファイルは拒否される（マジックバイト検証）', fakeRes.status === 415);
   const bigRes = await uploadBeat(a.hostToken, 'beat.wav', Buffer.alloc(1048577), 'audio/wav');
   check('サイズ上限を超えたら拒否される', bigRes.status === 413);
+  // iOSではContent-Typeが食い違うことがあるため、中身が正しければ受け付ける
+  const oddCtRes = await uploadBeat(a.hostToken, 'beat.wav', wav, 'audio/x-mpeg');
+  check('Content-Typeが食い違っても中身が音声なら受け付ける', oddCtRes.ok);
+  const noExtRes = await uploadBeat(a.hostToken, 'beat', wav, 'audio/wav');
+  const noExtBody = await noExtRes.json();
+  check('拡張子が無くてもContent-Typeから補って受け付ける',
+    noExtRes.ok && noExtBody.custom.name === 'beat.wav');
   const upRes = await uploadBeat(a.hostToken, 'my beat.wav', wav, 'audio/wav');
   const upBody = await upRes.json();
   check('ホストが自分のビートをアップロードできる', upRes.ok && upBody.ok && upBody.custom.size === wav.length);

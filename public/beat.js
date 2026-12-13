@@ -47,6 +47,10 @@
       this.customLoadingId = null;
       this.customLoadPromise = null;
       this.customSource = null;   // 再生中の AudioBufferSourceNode
+      this.customStatus = null;   // 'loading' | 'ready' | 'error'（UI表示用）
+      this.onCustomStatus = null; // (status, id) => void。app.js が表示に使う
+      this.customRetryTimer = null;
+      this.customRetryCount = 0;
       this.lastSyncBeat = null;   // デコード完了後に再同期するための控え
       this.lastSyncServerNow = null;
     }
@@ -142,28 +146,88 @@
       return ctx.state;
     }
 
+    /** カスタムビートの読み込み状態をUIへ知らせる（無音のまま始まらないように） */
+    setCustomStatus(status, id) {
+      this.customStatus = status;
+      if (typeof this.onCustomStatus === 'function') {
+        try { this.onCustomStatus(status, id); } catch { /* 表示側の失敗で止めない */ }
+      }
+    }
+
+    /**
+     * decodeAudioData の互換ラッパー。
+     * 古い Safari は Promise を返さずコールバック形式だけの場合があるため両対応し、
+     * 結果が空なら失敗として扱う（空のまま「読み込み済み」になると無音になる）。
+     */
+    decodeAudioDataCompat(data) {
+      const ctx = this.ensureContext();
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const ok = (buffer) => {
+          if (settled) return;
+          settled = true;
+          if (buffer && buffer.duration > 0) resolve(buffer);
+          else reject(new Error('custom beat decode returned empty buffer'));
+        };
+        const ng = (err) => { if (!settled) { settled = true; reject(err || new Error('decode failed')); } };
+        try {
+          // decodeAudioData は渡したバッファを detach するのでコピーを渡す
+          const ret = ctx.decodeAudioData(data.slice(0), ok, ng);
+          if (ret && typeof ret.then === 'function') ret.then(ok, ng);
+        } catch (err) { ng(err); }
+      });
+    }
+
+    /**
+     * ID3v2タグ（カバーアート画像など）を除いた音声本体を返す。
+     * iOS Safari の decodeAudioData は、カバーアート付きmp3など
+     * ID3タグの内容によってはデコードに失敗することがあるため、
+     * 失敗時の再試行用にタグを外したデータも用意する。タグが無ければ null。
+     */
+    stripId3v2(data) {
+      const bytes = new Uint8Array(data);
+      if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return null; // 'ID3'
+      const size = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14)
+        | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
+      let offset = 10 + size;
+      if (bytes[5] & 0x10) offset += 10; // フッター付き
+      if (offset <= 0 || offset >= bytes.length) return null;
+      return data.slice(offset);
+    }
+
     /**
      * 自分のビートをダウンロードしてデコードする（事前読み込み用）。
      * 同じidなら再取得しない。失敗したら例外を投げる（呼び出し側で表示）。
+     * デコード失敗時はID3タグを外して再試行する（カバーアート付きmp3対策）。
      */
     loadCustomBeat(url, id) {
       if (this.customBeatId === id && this.customBuffer) return Promise.resolve(this.customBuffer);
       if (this.customLoadingId === id && this.customLoadPromise) return this.customLoadPromise;
-      const ctx = this.ensureContext();
+      this.ensureContext();
       this.customLoadingId = id;
+      this.setCustomStatus('loading', id);
       this.customLoadPromise = (async () => {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`custom beat download failed: ${res.status}`);
         const data = await res.arrayBuffer();
-        // decodeAudioData は渡したバッファを detach するのでコピーを渡す
-        const buffer = await ctx.decodeAudioData(data.slice(0));
+        let buffer;
+        try {
+          buffer = await this.decodeAudioDataCompat(data);
+        } catch (err) {
+          const stripped = this.stripId3v2(data);
+          if (!stripped) throw err;
+          buffer = await this.decodeAudioDataCompat(stripped);
+        }
         this.customBuffer = buffer;
         this.customBeatId = id;
+        this.customRetryCount = 0;
+        this.setCustomStatus('ready', id);
         return buffer;
       })();
-      // 失敗時は次回また試せるように状態を戻す
+      // 失敗時は次回また試せるように状態を戻し、UIにも失敗を知らせる
       this.customLoadPromise.catch(() => {
         if (this.customLoadingId === id) { this.customLoadingId = null; this.customLoadPromise = null; }
+        this.setCustomStatus('error', id);
       });
       return this.customLoadPromise;
     }
@@ -178,6 +242,10 @@
       const customId = beat.pattern === 'custom' && beat.custom ? beat.custom.id : '';
       const key = beat.playing ? [beat.pattern, beat.bpm, beat.startedAt, customId].join(':') : 'stopped';
       if (key === this.scheduleKey) return;
+      // 強制再スケジュール（scheduleKey=null）では数え直さない。
+      // 開始時刻やビート自体が変わったときだけ再試行回数をリセットする
+      if (key !== this.lastRealScheduleKey) this.customRetryCount = 0;
+      this.lastRealScheduleKey = key;
       this.scheduleKey = key;
       this.stopScheduler();
       if (!beat.playing || !beat.startedAt) return;
@@ -225,7 +293,9 @@
       const custom = beat.custom;
       if (!custom) return;
       if (this.customBeatId !== custom.id || !this.customBuffer) {
-        // まだダウンロード/デコードできていない。終わったら現在の状態で再同期する
+        // まだダウンロード/デコードできていない。終わったら現在の状態で再同期し、
+        // 開始時刻を過ぎていても途中位置から合流して鳴らす（無音のままにしない）。
+        // 失敗したら少し待って再試行する（回線の一時的な失敗・デコード失敗対策）。
         this.loadCustomBeat(custom.url, custom.id).then(() => {
           if (this.lastSyncBeat && this.lastSyncBeat.playing
             && this.lastSyncBeat.pattern === 'custom'
@@ -233,9 +303,23 @@
             this.scheduleKey = null; // 強制再スケジュール
             this.sync(this.lastSyncBeat, this.lastSyncServerNow);
           }
-        }).catch(() => { /* 読めない端末は無音。ホスト側の表示で気づけるようにする */ });
+        }).catch(() => {
+          if (this.customRetryCount >= 5) return; // 諦める。失敗表示はUI側に出ている
+          this.customRetryCount += 1;
+          if (this.customRetryTimer) clearTimeout(this.customRetryTimer);
+          this.customRetryTimer = setTimeout(() => {
+            this.customRetryTimer = null;
+            if (this.lastSyncBeat && this.lastSyncBeat.playing
+              && this.lastSyncBeat.pattern === 'custom'
+              && this.lastSyncBeat.custom && this.lastSyncBeat.custom.id === custom.id) {
+              this.scheduleKey = null;
+              this.sync(this.lastSyncBeat, this.lastSyncServerNow);
+            }
+          }, 2500);
+        });
         return;
       }
+      this.resume(); // 割り込みで止まっていたら再生経路も起こす
       const buffer = this.customBuffer;
       const barSec = (4 * 60) / beat.bpm;
       // ループ長が小節の整数倍に近ければ、そこへ揃えてグリッドからずれないようにする
@@ -268,6 +352,8 @@
     stopScheduler() {
       if (this.timer) clearInterval(this.timer);
       this.timer = null;
+      if (this.customRetryTimer) clearTimeout(this.customRetryTimer);
+      this.customRetryTimer = null;
       if (this.customSource) {
         try { this.customSource.stop(); } catch { /* 既に止まっている */ }
         try { this.customSource.disconnect(); } catch { /* noop */ }
