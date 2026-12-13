@@ -291,6 +291,16 @@
       video.autoplay = true;
       video.playsInline = true; // iPhone Safariで全画面化せず再生する
       video.muted = true; // 音声は別経路（相手の声）で再生するので映像側は無音
+      video.defaultMuted = true;
+      // iOS Safariは属性でも指定しておく方が自動再生が安定する
+      video.setAttribute('muted', '');
+      video.setAttribute('playsinline', '');
+      // ストリームが後から付いた/読み込みが終わったタイミングでも再生を試みる
+      const tryPlayVideo = () => {
+        if (video.srcObject && !video.hidden && video.paused) video.play().catch(() => {});
+      };
+      video.addEventListener('loadedmetadata', tryPlayVideo);
+      video.addEventListener('canplay', tryPlayVideo);
       const placeholder = document.createElement('div');
       placeholder.className = 'video-placeholder';
       placeholder.innerHTML = '<div class="avatar">🎤</div><div class="ph-name"></div>';
@@ -324,7 +334,6 @@
       if (tile.video.srcObject !== (stream || null)) tile.video.srcObject = stream || null;
       tile.video.hidden = !showVideo;
       tile.video.classList.toggle('mirror', isSelf);
-      if (showVideo && tile.video.paused) tile.video.play().catch(() => {});
       tile.placeholder.hidden = showVideo;
       tile.placeholder.querySelector('.ph-name').textContent =
         p.cameraOn && !isSelf ? '映像を待っています…' : 'カメラOFF';
@@ -339,6 +348,14 @@
       if (p.id === mainId) continue;
       const tile = videoTiles.get(p.id);
       if (tile) thumbs.appendChild(tile.wrap);
+    }
+    // 配置（要素の移動）が終わってから再生を試みる。
+    // iOS Safariは要素を移動すると再生が止まることがあるため、
+    // 移動前にplay()しても止まったままになる場合がある。
+    for (const tile of videoTiles.values()) {
+      if (tile.video.srcObject && !tile.video.hidden && tile.video.paused) {
+        tile.video.play().catch(() => {});
+      }
     }
   }
 
@@ -661,7 +678,16 @@
       : `音声が止まっています（${status}）。画面をタップしてもう一度どうぞ`;
   };
   // iPhoneで止められた相手音声・ビートは、画面タップのタイミングで再試行する
-  const retryAudio = () => { if (voice) voice.retryRemoteAudio(); beatEngine.unlock(); };
+  const retryAudio = () => {
+    if (voice) voice.retryRemoteAudio();
+    beatEngine.unlock();
+    // 止まっている映像（自分のプレビュー含む）もタップのタイミングで再試行
+    for (const tile of videoTiles.values()) {
+      if (tile.video.srcObject && !tile.video.hidden && tile.video.paused) {
+        tile.video.play().catch(() => {});
+      }
+    }
+  };
   document.addEventListener('pointerdown', retryAudio);
   document.addEventListener('touchend', retryAudio);
   $('audio-unlock').onclick = retryAudio;

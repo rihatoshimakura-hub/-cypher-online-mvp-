@@ -219,6 +219,15 @@ try {
   b.send({ type: 'camera', cameraOn: false });
   check('カメラOFFも全員に共有される',
     await a.waitFor((c) => c.state.participants.find((p) => p.id === b.selfId)?.cameraOn === false));
+  // ローカルプレビュー表示バグの再発防止:
+  // プレースホルダーのdisplay:flexがhidden属性を上書きすると映像が覆われる
+  const stylesCss = await (await fetch(`${base}/styles.css`)).text();
+  check('hidden属性がCSSのdisplay指定に上書きされない',
+    stylesCss.includes('[hidden]') && stylesCss.includes('display:none !important'));
+  check('自分の映像はcameraStreamをタイルに接続して再生する',
+    appJs.includes('cameraOn ? cameraStream : null')
+    && appJs.includes("setAttribute('playsinline'")
+    && appJs.includes('loadedmetadata'));
 
   // シグナリング中継
   a.send({ type: 'signal', to: b.selfId, data: { kind: 'offer', sdp: 'dummy' } });
