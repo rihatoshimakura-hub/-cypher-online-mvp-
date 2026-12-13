@@ -202,6 +202,24 @@ try {
   check('録音停止も全員に共有される',
     await b.waitFor((c) => c.state.participants.find((p) => p.id === a.selfId)?.recording === false));
 
+  // カメラ（各自自由・デフォルトOFF）: UI・映像トラック切替・状態共有
+  check('カメラボタンと映像ステージがある', indexHtml.includes('id="camera-toggle"')
+    && indexHtml.includes('📷 カメラON') && indexHtml.includes('id="main-video-slot"')
+    && indexHtml.includes('id="video-thumbs"'));
+  check('カメラは控えめ画質（640x360・15fps）で取得する', appJs.includes('frameRate: { ideal: 15, max: 15 }')
+    && appJs.includes('width: { ideal: 640, max: 640 }') && appJs.includes('playsInline'));
+  check('映像トラックはreplaceTrackで切り替える（再ネゴシエーション不要）',
+    voiceJs.includes('setCameraTrack') && voiceJs.includes('replaceTrack')
+    && voiceJs.includes("addTransceiver('video'") && voiceJs.includes('getRemoteVideoStream'));
+  check('カメラ初期状態はOFFで全員に共有される',
+    b.state.participants.every((p) => p.cameraOn === false));
+  b.send({ type: 'camera', cameraOn: true }); // 観覧参加（マイクなし）でもカメラは使える
+  check('カメラONが全員に共有される',
+    await a.waitFor((c) => c.state.participants.find((p) => p.id === b.selfId)?.cameraOn === true));
+  b.send({ type: 'camera', cameraOn: false });
+  check('カメラOFFも全員に共有される',
+    await a.waitFor((c) => c.state.participants.find((p) => p.id === b.selfId)?.cameraOn === false));
+
   // シグナリング中継
   a.send({ type: 'signal', to: b.selfId, data: { kind: 'offer', sdp: 'dummy' } });
   check('WebRTCシグナリングが中継される',

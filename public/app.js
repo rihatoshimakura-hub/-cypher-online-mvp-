@@ -13,6 +13,10 @@
   const beatEngine = new BeatEngine();
   let lastAnnouncedMc = null;
   const blockedAudioPeers = new Set();
+  // カメラ（各自自由・デフォルトOFF）
+  let cameraStream = null;
+  let cameraOn = false;
+  const videoTiles = new Map(); // participantId -> タイル要素一式（再描画で作り直さない）
   // MC交代スクラッチの先読み予約（自動交代用）
   let scratchTimer = null;
   let scratchScheduleKey = null;
@@ -94,6 +98,8 @@
             if (stream) recorder.addRemote(peerId, stream);
             else recorder.removeRemote(peerId);
           },
+          // 相手のカメラ映像が届いた/止まったら表示を更新する
+          onRemoteVideo: () => renderVideos(),
         });
         $('join-screen').hidden = true;
         $('room-screen').hidden = false;
@@ -208,6 +214,134 @@
     beatEngine.playCheer('scratch', { delaySec: Math.max(0, delayMs) / 1000, durSec });
   }
 
+  /**
+   * カメラON/OFF（各自自由・デフォルトOFF。観覧参加でも使える）。
+   * 画質は控えめ（最大640x360・15fps）にして通信量とバッテリーに配慮する。
+   * ON/OFFは VoiceMesh.setCameraTrack（replaceTrack）で切り替えるため
+   * 再ネゴシエーションは起きない。状態はサーバー経由で全員に共有する。
+   */
+  async function setCamera(on) {
+    const status = $('camera-status');
+    if (on === cameraOn) return;
+    if (!on) {
+      cameraOn = false;
+      if (voice) await voice.setCameraTrack(null);
+      if (cameraStream) for (const t of cameraStream.getTracks()) t.stop();
+      cameraStream = null;
+      send({ type: 'camera', cameraOn: false });
+      status.textContent = 'カメラはOFFです（各自自由）';
+      updateCameraButton();
+      renderVideos();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      status.textContent = 'この端末のブラウザはカメラに対応していません';
+      return;
+    }
+    status.textContent = 'カメラを起動しています…';
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: 'user',
+          width: { ideal: 640, max: 640 },
+          height: { ideal: 360, max: 360 },
+          frameRate: { ideal: 15, max: 15 },
+        },
+      });
+    } catch (err) {
+      cameraStream = null;
+      status.textContent = err && err.name === 'NotAllowedError'
+        ? 'カメラを許可できませんでした。ブラウザの設定でカメラを許可してから、もう一度押してください'
+        : 'カメラを起動できませんでした。他のアプリで使用中か確認して、もう一度押してください';
+      return;
+    }
+    const track = cameraStream.getVideoTracks()[0];
+    if (!track) {
+      status.textContent = 'カメラを起動できませんでした';
+      return;
+    }
+    // 端末側でカメラが止められたら（他アプリに奪われる等）OFFに戻す
+    track.onended = () => { if (cameraOn) setCamera(false); };
+    cameraOn = true;
+    if (voice) await voice.setCameraTrack(track);
+    send({ type: 'camera', cameraOn: true });
+    status.textContent = 'カメラON中（あなたの映像が全員に届いています）';
+    updateCameraButton();
+    renderVideos();
+  }
+  function updateCameraButton() {
+    const btn = $('camera-toggle');
+    btn.textContent = cameraOn ? '📷 カメラOFF' : '📷 カメラON';
+    btn.classList.toggle('camera-on', cameraOn);
+  }
+
+  /**
+   * 映像表示: 今のMCが大きく映るメイン枠＋他の参加者は小さいサムネイル。
+   * カメラOFFの人は名前/アイコンのプレースホルダー。自分の映像はミラー表示。
+   * タイル要素は参加者ごとに使い回し、メイン/サムネイル間を移動させるだけ
+   * なので、交代のたびに映像が途切れない。
+   */
+  function videoTileFor(p) {
+    let tile = videoTiles.get(p.id);
+    if (!tile) {
+      const wrap = document.createElement('div');
+      wrap.className = 'video-tile';
+      const video = document.createElement('video');
+      video.autoplay = true;
+      video.playsInline = true; // iPhone Safariで全画面化せず再生する
+      video.muted = true; // 音声は別経路（相手の声）で再生するので映像側は無音
+      const placeholder = document.createElement('div');
+      placeholder.className = 'video-placeholder';
+      placeholder.innerHTML = '<div class="avatar">🎤</div><div class="ph-name"></div>';
+      const label = document.createElement('div');
+      label.className = 'video-label';
+      wrap.append(video, placeholder, label);
+      tile = { wrap, video, placeholder, label };
+      videoTiles.set(p.id, tile);
+    }
+    return tile;
+  }
+  function renderVideos() {
+    if (!state) return;
+    const mainSlot = $('main-video-slot');
+    const thumbs = $('video-thumbs');
+    // メインは今のMC。いなければカメラONの人、それもいなければ自分
+    const mainId = state.currentMcId
+      || (state.participants.find((p) => p.cameraOn) || {}).id
+      || selfId;
+    const alive = new Set(state.participants.map((p) => p.id));
+    for (const [id, tile] of [...videoTiles.entries()]) {
+      if (!alive.has(id)) { tile.wrap.remove(); videoTiles.delete(id); }
+    }
+    for (const p of state.participants) {
+      const tile = videoTileFor(p);
+      const isSelf = p.id === selfId;
+      const stream = isSelf
+        ? (cameraOn ? cameraStream : null)
+        : (p.cameraOn && voice ? voice.getRemoteVideoStream(p.id) : null);
+      const showVideo = Boolean(stream);
+      if (tile.video.srcObject !== (stream || null)) tile.video.srcObject = stream || null;
+      tile.video.hidden = !showVideo;
+      tile.video.classList.toggle('mirror', isSelf);
+      if (showVideo && tile.video.paused) tile.video.play().catch(() => {});
+      tile.placeholder.hidden = showVideo;
+      tile.placeholder.querySelector('.ph-name').textContent =
+        p.cameraOn && !isSelf ? '映像を待っています…' : 'カメラOFF';
+      tile.label.textContent = `${p.name}${isSelf ? '（あなた）' : ''}${state.currentMcId === p.id ? ' 🎤MC' : ''}`;
+      tile.wrap.classList.toggle('mc', state.currentMcId === p.id);
+      // メイン枠かサムネイル列へ（既にそこにあれば何もしない）
+      const parent = p.id === mainId ? mainSlot : thumbs;
+      if (tile.wrap.parentElement !== parent) parent.appendChild(tile.wrap);
+    }
+    // サムネイルは参加順に並べ直す（メインの人は除く）
+    for (const p of state.participants) {
+      if (p.id === mainId) continue;
+      const tile = videoTiles.get(p.id);
+      if (tile) thumbs.appendChild(tile.wrap);
+    }
+  }
+
   function render() {
     if (!state) return;
     const isHost = state.hostId === selfId;
@@ -264,7 +398,8 @@
         ${p.mutedByHost ? '<span class="badge">ミュート中</span>' : ''}
         ${state.currentMcId === p.id && p.hasMic && !p.mutedByHost ? '<span class="badge mic-open">🎤 マイク開いてます</span>' : ''}
         ${state.currentMcId === p.id && !p.hasMic ? '<span class="badge no-mic">マイクなし</span>' : ''}
-        ${p.recording ? '<span class="badge recording">⏺ 録音中</span>' : ''}`;
+        ${p.recording ? '<span class="badge recording">⏺ 録音中</span>' : ''}
+        ${p.cameraOn ? '<span class="badge">📷 カメラON</span>' : ''}`;
       li.querySelector('.name').textContent = p.name + (p.id === selfId ? '（あなた）' : '');
       if (isHost && p.id !== selfId) {
         const muteBtn = document.createElement('button');
@@ -286,6 +421,7 @@
         `⏺ ${othersRecording.map((p) => p.name).join('、')} が録音中です（あなたの声も録音されます）`;
     }
 
+    renderVideos();
     beatEngine.sync(state.beat, serverNow);
     scheduleAutoScratch();
   }
@@ -485,6 +621,7 @@
   $('join-with-mic').onclick = () => join({ create: false, withMic: true });
   $('join-watch').onclick = () => join({ create: false, withMic: false });
   $('create-room').onclick = () => join({ create: true, withMic: true });
+  $('camera-toggle').onclick = () => setCamera(!cameraOn);
   $('queue-toggle').onclick = () => {
     if (!state) return;
     send({ type: state.queue.includes(selfId) ? 'queue-leave' : 'queue-join' });
@@ -531,6 +668,7 @@
   $('leave').onclick = () => {
     if (recorder && !confirm('録音中です。退室すると録音ファイルは保存されません。退室しますか？')) return;
     if (recorder) send({ type: 'recording', recording: false });
+    if (cameraStream) for (const t of cameraStream.getTracks()) t.stop();
     if (voice) voice.close();
     if (ws) ws.close();
     location.href = '/';

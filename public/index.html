@@ -48,6 +48,16 @@
       <div id="mic-state" class="mic-state"></div>
     </div>
 
+    <!-- カメラ映像: 今のMCが大きく、他は小さいサムネイル。各自ON/OFF自由（デフォルトOFF） -->
+    <div id="video-stage" class="video-stage">
+      <div id="main-video-slot" class="main-video-slot"></div>
+      <div id="video-thumbs" class="video-thumbs"></div>
+    </div>
+    <div class="row">
+      <button id="camera-toggle" class="small ghost">📷 カメラON</button>
+      <span id="camera-status" class="conn-status">カメラはOFFです（各自自由）</span>
+    </div>
+
     <button id="audio-unlock" class="audio-unlock" hidden>🔊 相手の声が止まっています。ここをタップして再生</button>
 
     <div class="row">
