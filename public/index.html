@@ -55,6 +55,19 @@
       <span id="beat-check-status" class="conn-status"></span>
     </div>
 
+    <div class="record-box">
+      <div class="row">
+        <button id="record-toggle">⏺ 録音開始</button>
+        <span id="record-status" class="conn-status"></span>
+      </div>
+      <p class="record-note">録音はボタンを押したときだけ、この端末で録ります。ビート・自分の声・合いの手と、参加者の声も録音されます。録音中は他の参加者にも「録音中」と表示されます。</p>
+      <div id="recording-banner" class="recording-banner" hidden></div>
+      <div id="record-result" class="row" hidden>
+        <a id="record-download" class="record-download" href="#" download>⬇ 録音をダウンロード</a>
+        <button id="record-share" class="small" hidden>共有する</button>
+      </div>
+    </div>
+
     <div class="bar-display">
       <div id="bar-count" class="bar-count">小節 — / 8</div>
       <div id="beat-dots" class="beat-dots"><span></span><span></span><span></span><span></span></div>

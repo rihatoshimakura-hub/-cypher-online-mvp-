@@ -24,13 +24,20 @@
      * @param {(to:string, data:object)=>void} opts.sendSignal
      * @param {HTMLElement} opts.audioContainer リモート音声要素の置き場
      */
-    constructor({ selfId, localStream, sendSignal, audioContainer, onRemoteAudioState }) {
+    constructor({ selfId, localStream, sendSignal, audioContainer, onRemoteAudioState, onRemoteStream }) {
       this.selfId = selfId;
       this.localStream = localStream;
       this.sendSignal = sendSignal;
       this.audioContainer = audioContainer;
       this.onRemoteAudioState = onRemoteAudioState || (() => {});
+      this.onRemoteStream = onRemoteStream || (() => {}); // 録音ミックス用
       this.peers = new Map(); // peerId -> RTCPeerConnection
+      this.remoteStreams = new Map(); // peerId -> MediaStream（録音用）
+    }
+
+    /** 録音ミックス用: 現在つながっている相手の音声ストリーム一覧 */
+    getRemoteStreams() {
+      return [...this.remoteStreams.entries()].map(([peerId, stream]) => ({ peerId, stream }));
     }
 
     /** 参加者一覧に合わせて接続を張る/切る。IDが小さい側が offer を出す（衝突回避） */
@@ -70,7 +77,12 @@
         }
         el.muted = false;
         el.volume = 1;
-        el.srcObject = e.streams[0];
+        const stream = e.streams[0] || (e.track ? new MediaStream([e.track]) : null);
+        el.srcObject = stream;
+        if (stream) {
+          this.remoteStreams.set(peerId, stream);
+          this.onRemoteStream(peerId, stream);
+        }
         // iPhone Safari は自動再生を止めることがある。失敗したら画面側に知らせ、
         // タップ（ユーザー操作）のタイミングで retryRemoteAudio() から再試行する。
         this.tryPlay(peerId, el);
@@ -137,6 +149,7 @@
       if (pc) { try { pc.close(); } catch {} this.peers.delete(peerId); }
       const el = this.audioContainer.querySelector(`[data-peer="${peerId}"]`);
       if (el) el.remove();
+      if (this.remoteStreams.delete(peerId)) this.onRemoteStream(peerId, null);
       this.onRemoteAudioState(peerId, 'gone');
     }
 

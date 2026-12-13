@@ -99,6 +99,7 @@ function publicState(room) {
       barsPerTurn: BARS_PER_TURN,
       participants: [...room.participants.values()].map((p) => ({
         id: p.id, name: p.name, joinedAt: p.joinedAt, mutedByHost: p.mutedByHost, hasMic: Boolean(p.hasMic),
+        recording: Boolean(p.recording),
         isHost: p.id === room.hostId,
       })),
       queue: [...room.queue],
@@ -273,7 +274,7 @@ wss.on('connection', (ws) => {
         if (Date.now() > room.expiresAt) return send(ws, { type: 'error', code: 'room-expired', message: 'このルームは有効期限が切れています。' });
         if (room.participants.size >= MAX_PARTICIPANTS) return send(ws, { type: 'error', code: 'room-full', message: `満員です（最大${MAX_PARTICIPANTS}人）。` });
       }
-      const participant = { id: newId(), name, joinedAt: Date.now(), mutedByHost: false, hasMic: Boolean(msg.hasMic), ws };
+      const participant = { id: newId(), name, joinedAt: Date.now(), mutedByHost: false, hasMic: Boolean(msg.hasMic), recording: false, ws };
       room.participants.set(participant.id, participant);
       room.emptySince = null;
       if (!room.hostId) room.hostId = participant.id;
@@ -388,6 +389,15 @@ wss.on('connection', (ws) => {
             me.lastReactionAt = now;
             broadcast(room, { type: 'reaction', emoji, label: emoji, fromId: me.id });
           }
+        }
+        break;
+      }
+      case 'recording': {
+        // 録音中であることを全員に表示するための状態共有（音声自体は各端末で録る）
+        const self = room.participants.get(me.id);
+        if (self) {
+          self.recording = Boolean(msg.recording);
+          broadcastState(room);
         }
         break;
       }

@@ -88,6 +88,12 @@
             else blockedAudioPeers.delete(peerId);
             $('audio-unlock').hidden = blockedAudioPeers.size === 0;
           },
+          // 録音中に相手が増減したら、録音ミックスへ足す/外す
+          onRemoteStream: (peerId, stream) => {
+            if (!recorder) return;
+            if (stream) recorder.addRemote(peerId, stream);
+            else recorder.removeRemote(peerId);
+          },
         });
         $('join-screen').hidden = true;
         $('room-screen').hidden = false;
@@ -254,7 +260,8 @@
         ${queuePos >= 0 ? `<span class="badge">キュー${queuePos + 1}</span>` : ''}
         ${p.mutedByHost ? '<span class="badge">ミュート中</span>' : ''}
         ${state.currentMcId === p.id && p.hasMic && !p.mutedByHost ? '<span class="badge mic-open">🎤 マイク開いてます</span>' : ''}
-        ${state.currentMcId === p.id && !p.hasMic ? '<span class="badge no-mic">マイクなし</span>' : ''}`;
+        ${state.currentMcId === p.id && !p.hasMic ? '<span class="badge no-mic">マイクなし</span>' : ''}
+        ${p.recording ? '<span class="badge recording">⏺ 録音中</span>' : ''}`;
       li.querySelector('.name').textContent = p.name + (p.id === selfId ? '（あなた）' : '');
       if (isHost && p.id !== selfId) {
         const muteBtn = document.createElement('button');
@@ -266,6 +273,14 @@
         li.append(muteBtn, kickBtn);
       }
       ul.appendChild(li);
+    }
+
+    // 他の参加者が録音していたら知らせる（自分の録音はボタン表示で分かる）
+    const othersRecording = state.participants.filter((p) => p.recording && p.id !== selfId);
+    $('recording-banner').hidden = othersRecording.length === 0;
+    if (othersRecording.length) {
+      $('recording-banner').textContent =
+        `⏺ ${othersRecording.map((p) => p.name).join('、')} が録音中です（あなたの声も録音されます）`;
     }
 
     beatEngine.sync(state.beat, serverNow);
@@ -299,6 +314,169 @@
     el.textContent = emoji;
     clearTimeout(showReaction.timer);
     showReaction.timer = setTimeout(() => { el.textContent = ''; }, 1800);
+  }
+
+  /**
+   * 録音（ボタンを押したときだけ、この端末で録る。自動録音はしない）。
+   * ビート/スクラッチ/合いの手（BeatEngine master）＋相手の声
+   * （VoiceMesh のリモートストリーム）＋自分の声（localStream）を
+   * MediaStreamAudioDestinationNode にミックスして MediaRecorder で録る。
+   * 自分の声はトラックを複製して常時有効にし、MCの番以外でも
+   * 合いの手の声などが録音に入るようにする（相手への送信は従来どおり
+   * 今のMCだけ）。音声合成の合いの手は録音に入らないため、録音中は
+   * BeatEngine がフォルマント合成に切り替えてミックスへ入れる。
+   */
+  let recorder = null;
+  let lastRecordUrl = null;
+  let lastRecordFile = null;
+
+  function pickRecordMime() {
+    if (typeof MediaRecorder === 'undefined') return null;
+    const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+    for (const mime of candidates) {
+      try { if (MediaRecorder.isTypeSupported(mime)) return mime; } catch { /* 次の候補へ */ }
+    }
+    return ''; // ブラウザ既定に任せる
+  }
+  function recordExt(mime) {
+    if (mime.includes('mp4')) return 'm4a';
+    if (mime.includes('ogg')) return 'ogg';
+    return 'webm';
+  }
+  function recordStamp(d) {
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  }
+  function setRecordUi() {
+    const btn = $('record-toggle');
+    btn.textContent = recorder ? '⏹ 録音停止' : '⏺ 録音開始';
+    btn.classList.toggle('recording', Boolean(recorder));
+  }
+
+  async function startRecording() {
+    if (recorder) return;
+    const mime = pickRecordMime();
+    beatEngine.unlock();
+    const ctx = beatEngine.ensureContext();
+    await beatEngine.resume();
+    if (mime === null || typeof ctx.createMediaStreamDestination !== 'function') {
+      $('record-status').textContent = 'この端末のブラウザは録音に対応していません';
+      return;
+    }
+    const dest = ctx.createMediaStreamDestination();
+    const comp = ctx.createDynamicsCompressor(); // 音割れ防止
+    const mix = ctx.createGain();
+    mix.gain.value = 0.9;
+    mix.connect(comp).connect(dest);
+    const cleanups = [];
+    const connectToMix = (node, gainValue) => {
+      const g = ctx.createGain();
+      g.gain.value = gainValue;
+      node.connect(g).connect(mix);
+      cleanups.push(() => { try { node.disconnect(g); } catch {} try { g.disconnect(); } catch {} });
+      return g;
+    };
+    // ビート・スクラッチ・合いの手
+    connectToMix(beatEngine.getRecordTap(), 0.9);
+    // 自分の声（複製トラックを常時有効に。観覧参加なら入らない）
+    let cloneTrack = null;
+    if (localStream && localStream.getAudioTracks().length) {
+      cloneTrack = localStream.getAudioTracks()[0].clone();
+      cloneTrack.enabled = true;
+      connectToMix(ctx.createMediaStreamSource(new MediaStream([cloneTrack])), 1);
+    }
+    const remoteNodes = new Map();
+    const rec = {
+      chunks: [],
+      startedAt: Date.now(),
+      timer: null,
+      addRemote(peerId, stream) {
+        if (remoteNodes.has(peerId) || !stream) return;
+        try {
+          const src = ctx.createMediaStreamSource(stream);
+          const g = ctx.createGain();
+          g.gain.value = 1;
+          src.connect(g).connect(mix);
+          remoteNodes.set(peerId, { src, g });
+        } catch { /* つなげない相手は録音に入らない */ }
+      },
+      removeRemote(peerId) {
+        const entry = remoteNodes.get(peerId);
+        if (!entry) return;
+        try { entry.src.disconnect(); } catch {}
+        try { entry.g.disconnect(); } catch {}
+        remoteNodes.delete(peerId);
+      },
+    };
+    if (voice) for (const { peerId, stream } of voice.getRemoteStreams()) rec.addRemote(peerId, stream);
+
+    let mr;
+    try {
+      mr = new MediaRecorder(dest.stream, mime ? { mimeType: mime } : undefined);
+    } catch {
+      cleanups.forEach((fn) => fn());
+      if (cloneTrack) cloneTrack.stop();
+      $('record-status').textContent = '録音を開始できませんでした';
+      return;
+    }
+    rec.mr = mr;
+    recorder = rec;
+    mr.ondataavailable = (e) => { if (e.data && e.data.size) rec.chunks.push(e.data); };
+    mr.onstop = () => {
+      const durationSec = Math.round((Date.now() - rec.startedAt) / 1000);
+      clearInterval(rec.timer);
+      cleanups.forEach((fn) => fn());
+      [...remoteNodes.keys()].forEach((peerId) => rec.removeRemote(peerId));
+      if (cloneTrack) cloneTrack.stop();
+      try { mix.disconnect(); comp.disconnect(); } catch {}
+      beatEngine.setRecordingMode(false);
+      recorder = null;
+      send({ type: 'recording', recording: false });
+      setRecordUi();
+      const type = mr.mimeType || mime || 'audio/webm';
+      const blob = new Blob(rec.chunks, { type });
+      if (lastRecordUrl) URL.revokeObjectURL(lastRecordUrl);
+      lastRecordUrl = URL.createObjectURL(blob);
+      const filename = `cypher-${recordStamp(new Date(rec.startedAt))}.${recordExt(type)}`;
+      try { lastRecordFile = new File([blob], filename, { type }); } catch { lastRecordFile = null; }
+      const link = $('record-download');
+      link.href = lastRecordUrl;
+      link.download = filename;
+      link.textContent = `⬇ 録音をダウンロード（${Math.floor(durationSec / 60)}分${durationSec % 60}秒・${(blob.size / 1024 / 1024).toFixed(1)}MB）`;
+      $('record-share').hidden = !(lastRecordFile && navigator.canShare
+        && navigator.canShare({ files: [lastRecordFile] }));
+      $('record-result').hidden = false;
+      $('record-status').textContent = '録音が終わりました。下から保存できます';
+    };
+    beatEngine.setRecordingMode(true);
+    mr.start(1000);
+    send({ type: 'recording', recording: true });
+    setRecordUi();
+    $('record-result').hidden = true;
+    const tick = () => {
+      const sec = Math.floor((Date.now() - rec.startedAt) / 1000);
+      $('record-status').textContent =
+        `⏺ 録音中 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}（参加者の声も録音されています）`;
+    };
+    tick();
+    rec.timer = setInterval(tick, 500);
+  }
+
+  function stopRecording() {
+    if (recorder && recorder.mr && recorder.mr.state !== 'inactive') recorder.mr.stop();
+  }
+
+  $('record-toggle').onclick = () => {
+    if (recorder) stopRecording();
+    else startRecording();
+  };
+  $('record-share').onclick = async () => {
+    if (!lastRecordFile) return;
+    try { await navigator.share({ files: [lastRecordFile], title: 'CYPHER 録音' }); } catch { /* キャンセル等 */ }
+  };
+  if (typeof MediaRecorder === 'undefined') {
+    $('record-toggle').disabled = true;
+    $('record-status').textContent = 'この端末のブラウザは録音に対応していません';
   }
 
   $('join-with-mic').onclick = () => join({ create: false, withMic: true });
@@ -348,6 +526,8 @@
   document.addEventListener('touchend', retryAudio);
   $('audio-unlock').onclick = retryAudio;
   $('leave').onclick = () => {
+    if (recorder && !confirm('録音中です。退室すると録音ファイルは保存されません。退室しますか？')) return;
+    if (recorder) send({ type: 'recording', recording: false });
     if (voice) voice.close();
     if (ws) ws.close();
     location.href = '/';

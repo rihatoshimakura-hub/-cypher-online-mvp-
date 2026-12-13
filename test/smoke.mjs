@@ -179,6 +179,22 @@ try {
   check('ホストのミュートが反映される',
     await b.waitFor((c) => c.state.participants.find((p) => p.id === b.selfId)?.mutedByHost === true));
 
+  // 録音（手動ボタン）: UI・ミックス経路・録音中状態の共有
+  check('録音ボタンと注意表示がある', indexHtml.includes('id="record-toggle"')
+    && indexHtml.includes('録音はボタンを押したときだけ')
+    && indexHtml.includes('参加者の声も録音'));
+  check('録音ミックスの実装がある', appJs.includes('MediaRecorder')
+    && appJs.includes('createMediaStreamDestination') && appJs.includes('getRemoteStreams')
+    && appJs.includes('getRecordTap') && beatJs.includes('setRecordingMode'));
+  const voiceJs = await (await fetch(`${base}/voice.js`)).text();
+  check('相手の声ストリーム取得インターフェースがある', voiceJs.includes('getRemoteStreams'));
+  a.send({ type: 'recording', recording: true });
+  check('録音中であることが全員に共有される',
+    await b.waitFor((c) => c.state.participants.find((p) => p.id === a.selfId)?.recording === true));
+  a.send({ type: 'recording', recording: false });
+  check('録音停止も全員に共有される',
+    await b.waitFor((c) => c.state.participants.find((p) => p.id === a.selfId)?.recording === false));
+
   // シグナリング中継
   a.send({ type: 'signal', to: b.selfId, data: { kind: 'offer', sdp: 'dummy' } });
   check('WebRTCシグナリングが中継される',

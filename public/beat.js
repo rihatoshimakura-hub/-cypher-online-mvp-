@@ -40,6 +40,7 @@
       this.timer = null;
       this.scheduleKey = null;
       this.lastResumeAt = 0;
+      this.recordingMode = false; // 録音中は合いの手を合成音にして録音ミックスへ入れる
     }
 
     /**
@@ -76,6 +77,22 @@
       this.resume();
       return this.ctx;
     }
+
+    /**
+     * 録音ミックス用のタップ。ビート・スクラッチ・合成合いの手は
+     * すべて master を通るので、ここから分岐すれば録音に入る。
+     */
+    getRecordTap() {
+      this.ensureContext();
+      return this.master;
+    }
+
+    /**
+     * 録音モード中は、音声合成（speechSynthesis）の合いの手を使わない。
+     * 音声合成は Web Audio の外で鳴るため録音ミックスに入らないので、
+     * 代わりにフォルマント合成（master 経由）で鳴らして録音に含める。
+     */
+    setRecordingMode(on) { this.recordingMode = Boolean(on); }
 
     /** running でなければ resume と <audio> 再生を試みる（連打防止に間引く） */
     resume() {
@@ -255,7 +272,7 @@
       const ctx = this.ensureContext();
       this.resume();
       const synth = () => this.synthCheer(kind, { delaySec, durSec });
-      if (BeatEngine.CHEER_SPEECH[kind] && delaySec <= 0) this.speakCheer(kind, synth);
+      if (BeatEngine.CHEER_SPEECH[kind] && delaySec <= 0 && !this.recordingMode) this.speakCheer(kind, synth);
       else synth();
     }
 
