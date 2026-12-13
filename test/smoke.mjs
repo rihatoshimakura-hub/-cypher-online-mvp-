@@ -132,11 +132,19 @@ try {
     && indexHtml.includes('スクラッチ'));
   check('合いの手は音声合成＋フォルマント合成', beatJs.includes('speechSynthesis') && beatJs.includes('formantVoice'));
   check('スクラッチ音生成がある', beatJs.includes('scratchSound'));
+  check('スクラッチはフル版約1.7秒・短い往復8回＋最後の長めの擦り',
+    beatJs.includes('SCRATCH_FULL_DUR = 1.7') && beatJs.includes('strokeCount = full ? 8')
+    && beatJs.includes('finalDur = full ? 0.45'));
+  check('スクラッチはフォルマント＋高域ノイズの声サンプル風合成',
+    beatJs.includes('母音フォルマント3段') && beatJs.includes('10800')
+    && beatJs.includes('out.connect(this.master)'));
   // MC交代スクラッチ: トグルUI・先読み予約・mc-change通知
   const appJs = await (await fetch(`${base}/app.js`)).text();
   check('交代スクラッチのトグルがある', indexHtml.includes('id="auto-scratch-toggle"'));
   check('交代スクラッチの先読み予約がある', appJs.includes('scheduleAutoScratch') && appJs.includes('mc-change'));
   check('開始スクラッチの再生処理がある', appJs.includes("msg.reason === 'start'"));
+  check('開始・交代スクラッチは1拍の短縮版（durSec指定）',
+    (appJs.match(/playCheer\('scratch', \{[^}]*durSec/g) || []).length >= 3);
   await sleep(800); // 直前のリアクションのクールダウン明けを待つ
   const before = a.reactions.length;
   b.send({ type: 'reaction', kind: 'gaya' });

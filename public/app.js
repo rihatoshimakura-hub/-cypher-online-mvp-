@@ -201,8 +201,11 @@
     if (Date.now() - lastScratchPlayedAt < 1500) return;
     const delayMs = (msg.at || serverNow()) - serverNow();
     if (delayMs < -1000) return; // 大きく遅れて届いた通知は鳴らさない
+    // 手動交代もフル版ではなく、1拍に収まる短縮版を鳴らす。
+    const beatMs = (60 * 1000) / state.beat.bpm;
+    const durSec = Math.min(0.7, Math.max(0.35, beatMs / 1000));
     lastScratchPlayedAt = Date.now() + Math.max(0, delayMs);
-    beatEngine.playCheer('scratch', { delaySec: Math.max(0, delayMs) / 1000 });
+    beatEngine.playCheer('scratch', { delaySec: Math.max(0, delayMs) / 1000, durSec });
   }
 
   function render() {
