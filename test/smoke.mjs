@@ -67,7 +67,7 @@ try {
   // クライアントA: ルーム作成（ホスト）
   const a = makeClient();
   await new Promise((r) => a.ws.on('open', r));
-  a.send({ type: 'join', create: true, name: 'ホストMC' });
+  a.send({ type: 'join', create: true, name: 'ホストMC', hasMic: true });
   check('Aが入室し状態を受け取る', await a.waitFor((c) => c.selfId && c.state));
   const code = a.state.code;
   check('ルームコードが発行される', /^[A-Z0-9]{6}$/.test(code));
@@ -80,9 +80,13 @@ try {
   // クライアントB: 招待コードで参加
   const b = makeClient();
   await new Promise((r) => b.ws.on('open', r));
-  b.send({ type: 'join', roomCode: code, name: 'ゲストMC' });
+  b.send({ type: 'join', roomCode: code, name: 'ゲストMC', hasMic: false });
   check('Bが同じルームに入る', await b.waitFor((c) => c.selfId && c.state && c.state.participants.length === 2));
   check('A側にも参加者2人が配信される', await a.waitFor((c) => c.state.participants.length === 2));
+
+  check('マイク有無が参加者一覧に共有される',
+    a.state.participants.find((p) => p.id === a.selfId)?.hasMic === true &&
+    a.state.participants.find((p) => p.id === b.selfId)?.hasMic === false);
 
   // キュー参加
   a.send({ type: 'queue-join' });

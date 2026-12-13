@@ -12,6 +12,7 @@
   let serverOffsetMs = 0; // serverTime - clientTime の推定
   const beatEngine = new BeatEngine();
   let lastAnnouncedMc = null;
+  const blockedAudioPeers = new Set();
 
   const serverNow = () => Date.now() + serverOffsetMs;
 
@@ -62,7 +63,7 @@
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(`${proto}//${location.host}/ws`);
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'join', create, roomCode: code, name }));
+      ws.send(JSON.stringify({ type: 'join', create, roomCode: code, name, hasMic: Boolean(localStream) }));
       syncClock();
     };
     ws.onmessage = (event) => {
@@ -78,6 +79,11 @@
           localStream,
           sendSignal: (to, data) => send({ type: 'signal', to, data }),
           audioContainer: $('remote-audios'),
+          onRemoteAudioState: (peerId, audioState) => {
+            if (audioState === 'blocked') blockedAudioPeers.add(peerId);
+            else blockedAudioPeers.delete(peerId);
+            $('audio-unlock').hidden = blockedAudioPeers.size === 0;
+          },
         });
         $('join-screen').hidden = true;
         $('room-screen').hidden = false;
@@ -136,11 +142,16 @@
       voice.setPeers(state.participants.map((p) => p.id));
       voice.setMicEnabled(micOpen);
     }
-    $('mic-state').textContent = !localStream
-      ? '観覧参加中（マイクなし）'
-      : mutedByHost ? 'ホストにミュートされています'
-      : isMyTurn ? '🎤 あなたの番！マイクが開いています'
-      : 'マイクは自動ミュート中';
+    const currentMc = state.participants.find((p) => p.id === state.currentMcId);
+    $('mic-state').textContent = isMyTurn
+      ? (!localStream ? '⚠ あなたの番ですがマイクがありません（観覧参加中）'
+        : mutedByHost ? 'ホストにミュートされています'
+        : '🎤 あなたの番！マイクが開いています')
+      : currentMc
+        ? (!currentMc.hasMic ? `⚠ ${currentMc.name} はマイクなしで参加しています`
+          : currentMc.mutedByHost ? `${currentMc.name} はホストにミュートされています`
+          : `🎤 ${currentMc.name} のマイクが開いています`)
+        : (!localStream ? '観覧参加中（マイクなし）' : 'マイクは自動ミュート中');
     $('mic-state').classList.toggle('open', micOpen);
     if (isMyTurn && lastAnnouncedMc !== selfId && navigator.vibrate) navigator.vibrate(120);
     lastAnnouncedMc = state.currentMcId;
@@ -165,7 +176,9 @@
         ${p.isHost ? '<span class="badge">ホスト</span>' : ''}
         ${state.currentMcId === p.id ? '<span class="badge mc">MC</span>' : ''}
         ${queuePos >= 0 ? `<span class="badge">キュー${queuePos + 1}</span>` : ''}
-        ${p.mutedByHost ? '<span class="badge">ミュート中</span>' : ''}`;
+        ${p.mutedByHost ? '<span class="badge">ミュート中</span>' : ''}
+        ${state.currentMcId === p.id && p.hasMic && !p.mutedByHost ? '<span class="badge mic-open">🎤 マイク開いてます</span>' : ''}
+        ${state.currentMcId === p.id && !p.hasMic ? '<span class="badge no-mic">マイクなし</span>' : ''}`;
       li.querySelector('.name').textContent = p.name + (p.id === selfId ? '（あなた）' : '');
       if (isHost && p.id !== selfId) {
         const muteBtn = document.createElement('button');
@@ -232,6 +245,11 @@
   document.querySelectorAll('.reaction-buttons button').forEach((btn) => {
     btn.onclick = () => send({ type: 'reaction', emoji: btn.dataset.emoji });
   });
+  // iPhoneで止められた相手音声は、画面タップのタイミングで再試行する
+  const retryAudio = () => { if (voice) voice.retryRemoteAudio(); beatEngine.ensureContext(); };
+  document.addEventListener('pointerdown', retryAudio);
+  document.addEventListener('touchend', retryAudio);
+  $('audio-unlock').onclick = retryAudio;
   $('leave').onclick = () => {
     if (voice) voice.close();
     if (ws) ws.close();

@@ -24,11 +24,12 @@
      * @param {(to:string, data:object)=>void} opts.sendSignal
      * @param {HTMLElement} opts.audioContainer リモート音声要素の置き場
      */
-    constructor({ selfId, localStream, sendSignal, audioContainer }) {
+    constructor({ selfId, localStream, sendSignal, audioContainer, onRemoteAudioState }) {
       this.selfId = selfId;
       this.localStream = localStream;
       this.sendSignal = sendSignal;
       this.audioContainer = audioContainer;
+      this.onRemoteAudioState = onRemoteAudioState || (() => {});
       this.peers = new Map(); // peerId -> RTCPeerConnection
     }
 
@@ -67,8 +68,16 @@
           el.dataset.peer = peerId;
           this.audioContainer.appendChild(el);
         }
+        el.muted = false;
+        el.volume = 1;
         el.srcObject = e.streams[0];
-        el.play().catch(() => { /* ユーザー操作後に再試行される */ });
+        // iPhone Safari は自動再生を止めることがある。失敗したら画面側に知らせ、
+        // タップ（ユーザー操作）のタイミングで retryRemoteAudio() から再試行する。
+        this.tryPlay(peerId, el);
+        if (e.track) {
+          e.track.onunmute = () => this.tryPlay(peerId, el);
+          e.track.onmute = () => this.onRemoteAudioState(peerId, 'muted');
+        }
       };
       pc.onconnectionstatechange = () => {
         if (['failed', 'closed'].includes(pc.connectionState)) this.closePeer(peerId);
@@ -102,6 +111,21 @@
       } catch (err) { console.warn('signal handling failed', err); }
     }
 
+    tryPlay(peerId, el) {
+      const p = el.play();
+      if (p && p.catch) {
+        p.then(() => this.onRemoteAudioState(peerId, 'playing'))
+         .catch(() => this.onRemoteAudioState(peerId, 'blocked'));
+      }
+    }
+
+    /** 画面タップ等のユーザー操作時に呼ぶ。止められた相手音声をまとめて再試行する */
+    retryRemoteAudio() {
+      this.audioContainer.querySelectorAll('audio[data-peer]').forEach((el) => {
+        if (el.paused) this.tryPlay(el.dataset.peer, el);
+      });
+    }
+
     /** 今のMCのときだけ true。それ以外はトラック無効＝声が送られない */
     setMicEnabled(enabled) {
       if (!this.localStream) return;
@@ -113,6 +137,7 @@
       if (pc) { try { pc.close(); } catch {} this.peers.delete(peerId); }
       const el = this.audioContainer.querySelector(`[data-peer="${peerId}"]`);
       if (el) el.remove();
+      this.onRemoteAudioState(peerId, 'gone');
     }
 
     close() {
