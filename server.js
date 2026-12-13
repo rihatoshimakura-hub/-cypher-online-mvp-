@@ -66,6 +66,8 @@ function createRoom() {
     queue: [],               // participant ids（入った順）
     currentMcId: null,
     turnStartBar: 0,
+    turnSeq: 0,              // MC交代の通し番号（スクラッチ二重再生防止）
+    autoScratch: true,       // MC交代時の自動スクラッチ（ホストが切替可）
     beat: { pattern: 'boom-bap', bpm: 90, playing: false, startedAt: null },
   };
   rooms.set(room.code, room);
@@ -103,6 +105,8 @@ function publicState(room) {
       currentMcId: room.currentMcId,
       nextMcId: nextMcId(room),
       turnStartBar: room.turnStartBar,
+      turnSeq: room.turnSeq,
+      autoScratch: room.autoScratch,
       beat: { ...room.beat },
     },
   };
@@ -117,6 +121,19 @@ function broadcast(room, obj) {
   }
 }
 function broadcastState(room) { broadcast(room, publicState(room)); }
+
+/**
+ * MC交代・ビート開始を全員へ通知する。クライアントは at（サーバー時刻）に
+ * 合わせてスクラッチを鳴らすので、全員の端末でほぼ同時に聞こえる。
+ * ビート停止中・自動スクラッチOFF・同一MCのままでは通知しない。
+ * reason 'start'（ビート開始の合図）は fromId/toId が null でも通知する。
+ */
+function notifyMcChange(room, { fromId, toId, at, reason }) {
+  if (!room.autoScratch || !room.beat.playing) return;
+  if (reason !== 'start' && (!fromId || !toId || fromId === toId)) return;
+  room.turnSeq += 1;
+  broadcast(room, { type: 'mc-change', fromId, toId, at, reason, turnSeq: room.turnSeq });
+}
 
 function advanceMc(room, { resetTurnBar = true } = {}) {
   const next = nextMcId(room);
@@ -136,10 +153,14 @@ function tickRooms() {
       broadcastState(room);
     } else if (bar >= room.turnStartBar + BARS_PER_TURN) {
       // 遅延で複数ターン分進んでいたら、その分だけ回す
+      const fromId = room.currentMcId;
       const turns = Math.floor((bar - room.turnStartBar) / BARS_PER_TURN);
       for (let i = 0; i < turns; i++) room.currentMcId = nextMcId(room);
       room.turnStartBar += turns * BARS_PER_TURN;
+      // 交代した小節頭のサーバー時刻（クライアントは少し前から先読み再生する）
+      const boundaryAt = room.beat.startedAt + room.turnStartBar * barDurationMs(room.beat.bpm);
       broadcastState(room);
+      notifyMcChange(room, { fromId, toId: room.currentMcId, at: boundaryAt, reason: 'auto' });
     }
   }
 }
@@ -298,6 +319,8 @@ wss.on('connection', (ws) => {
         room.turnStartBar = 0;
         if (room.queue.length && !room.queue.includes(room.currentMcId)) room.currentMcId = room.queue[0];
         broadcastState(room);
+        // 開始の合図スクラッチ（クライアントはビートの頭で擦り終わるよう合わせる）
+        notifyMcChange(room, { fromId: null, toId: room.currentMcId, at: room.beat.startedAt, reason: 'start' });
         break;
       case 'beat-stop':
         if (!hostOnly()) break;
@@ -316,9 +339,18 @@ wss.on('connection', (ws) => {
         broadcastState(room);
         break;
       }
-      case 'next-mc':
+      case 'next-mc': {
         if (!hostOnly()) break;
+        const fromId = room.currentMcId;
         if (room.queue.length > 1) advanceMc(room);
+        broadcastState(room);
+        // 手動交代は予測できないので、少し未来の時刻を指定して全員で合わせる
+        notifyMcChange(room, { fromId, toId: room.currentMcId, at: Date.now() + 250, reason: 'manual' });
+        break;
+      }
+      case 'auto-scratch-config':
+        if (!hostOnly()) break;
+        room.autoScratch = Boolean(msg.enabled);
         broadcastState(room);
         break;
       case 'mute': {

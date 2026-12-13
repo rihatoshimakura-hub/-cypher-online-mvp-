@@ -13,6 +13,10 @@
   const beatEngine = new BeatEngine();
   let lastAnnouncedMc = null;
   const blockedAudioPeers = new Set();
+  // MC交代スクラッチの先読み予約（自動交代用）
+  let scratchTimer = null;
+  let scratchScheduleKey = null;
+  let lastScratchPlayedAt = 0; // 二重再生防止（先読みとサーバー通知の重なり）
 
   const serverNow = () => Date.now() + serverOffsetMs;
 
@@ -94,6 +98,8 @@
         render();
       } else if (msg.type === 'signal') {
         if (voice) voice.handleSignal(msg.from, msg.data);
+      } else if (msg.type === 'mc-change') {
+        onMcChange(msg);
       } else if (msg.type === 'reaction') {
         showReaction(msg.label || msg.emoji);
         if (msg.kind) beatEngine.playCheer(msg.kind); // 全員の端末で合いの手の音を鳴らす
@@ -123,6 +129,74 @@
   function nameOf(id) {
     const p = state && state.participants.find((x) => x.id === id);
     return p ? p.name : '—';
+  }
+
+  /**
+   * MC交代スクラッチ（自動交代の先読み予約）。
+   * DJが交代の合図で入れるスクラッチは、最後の1拍あたりから擦って
+   * 次のMCの頭（小節頭）に繋ぐのが自然なので、交代時刻の少し前に
+   * 鳴らし始める。交代時刻はサーバー時刻基準（beat.startedAt +
+   * (turnStartBar + barsPerTurn) 小節）で全員が同じ値を計算できるため、
+   * 全員の端末でほぼ同時に鳴る。
+   */
+  function scheduleAutoScratch() {
+    const usable = state && state.beat.playing && state.beat.startedAt
+      && state.autoScratch !== false && state.currentMcId && state.queue.length > 1;
+    if (!usable) {
+      if (scratchTimer) clearTimeout(scratchTimer);
+      scratchTimer = null;
+      scratchScheduleKey = null;
+      return;
+    }
+    const barMs = (4 * 60 * 1000) / state.beat.bpm;
+    const beatMs = barMs / 4;
+    const switchAt = state.beat.startedAt + (state.turnStartBar + state.barsPerTurn) * barMs;
+    const key = [state.beat.startedAt, state.turnStartBar, state.currentMcId].join(':');
+    if (key === scratchScheduleKey) return; // 既に予約済み
+    if (scratchTimer) clearTimeout(scratchTimer);
+    scratchScheduleKey = key;
+    // 最後の1拍ぶん擦って小節頭で終わる長さ（速いBPMでも短すぎないよう下限あり）
+    const durSec = Math.min(0.7, Math.max(0.35, beatMs / 1000));
+    const startAt = switchAt - durSec * 1000;
+    const delayMs = startAt - serverNow();
+    if (delayMs < -200) return; // 既に過ぎている（途中参加など）なら鳴らさない
+    scratchTimer = setTimeout(() => {
+      scratchTimer = null;
+      // 予約後に状態が変わっていたら（手動交代・停止・OFF等）鳴らさない
+      if (!state || !state.beat.playing || state.autoScratch === false) return;
+      if ([state.beat.startedAt, state.turnStartBar, state.currentMcId].join(':') !== key) return;
+      lastScratchPlayedAt = Date.now();
+      beatEngine.playCheer('scratch', { durSec });
+    }, Math.max(0, delayMs));
+  }
+
+  /**
+   * サーバーからのMC交代通知。
+   * 手動交代は予測できないので、指定された未来時刻（at）に合わせて鳴らす。
+   * 自動交代は先読み予約で既に鳴らしているはずなので、
+   * 直近に鳴らしていたら二重に鳴らさない（先読みが間に合わなかった場合の保険）。
+   */
+  function onMcChange(msg) {
+    if (!state || !state.beat.playing || state.autoScratch === false) return;
+    if (msg.reason === 'start') {
+      // 開始の合図: 交代時と同じく、ビートの頭（at）で擦り終わるよう
+      // 最後の1拍ぶん前から鳴らす。頭から鳴らすと最初のMCの出だしと
+      // ぶつかるし、カウントイン代わりにもなる。
+      const beatMs = (60 * 1000) / state.beat.bpm;
+      let durSec = Math.min(0.7, Math.max(0.35, beatMs / 1000));
+      const remainingMs = (msg.at || serverNow()) - serverNow();
+      if (remainingMs < -1000) return; // 大きく遅れて届いた通知は鳴らさない
+      if (remainingMs > 0) durSec = Math.min(durSec, Math.max(0.2, remainingMs / 1000));
+      const delayMs = Math.max(0, remainingMs - durSec * 1000);
+      lastScratchPlayedAt = Date.now() + delayMs;
+      beatEngine.playCheer('scratch', { delaySec: delayMs / 1000, durSec });
+      return;
+    }
+    if (Date.now() - lastScratchPlayedAt < 1500) return;
+    const delayMs = (msg.at || serverNow()) - serverNow();
+    if (delayMs < -1000) return; // 大きく遅れて届いた通知は鳴らさない
+    lastScratchPlayedAt = Date.now() + Math.max(0, delayMs);
+    beatEngine.playCheer('scratch', { delaySec: Math.max(0, delayMs) / 1000 });
   }
 
   function render() {
@@ -166,6 +240,7 @@
       $('beat-pattern').value = state.beat.pattern;
       $('bpm').value = state.beat.bpm;
       $('bpm-value').textContent = state.beat.bpm;
+      $('auto-scratch-toggle').checked = state.autoScratch !== false;
     }
 
     const ul = $('participants');
@@ -194,6 +269,7 @@
     }
 
     beatEngine.sync(state.beat, serverNow);
+    scheduleAutoScratch();
   }
 
   // 小節・拍カウント表示（サーバー時刻基準）
@@ -240,6 +316,7 @@
   };
   $('beat-toggle').onclick = () => { beatEngine.unlock(); send({ type: state && state.beat.playing ? 'beat-stop' : 'beat-start' }); };
   $('next-mc-btn').onclick = () => send({ type: 'next-mc' });
+  $('auto-scratch-toggle').onchange = (e) => send({ type: 'auto-scratch-config', enabled: e.target.checked });
   $('beat-pattern').onchange = (e) => send({ type: 'beat-config', pattern: e.target.value });
   $('bpm').oninput = (e) => { $('bpm-value').textContent = e.target.value; };
   $('bpm').onchange = (e) => send({ type: 'beat-config', bpm: Number(e.target.value) });

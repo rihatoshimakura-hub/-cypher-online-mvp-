@@ -247,20 +247,22 @@
       } catch { fallback(); }
     }
 
-    playCheer(kind) {
+    /**
+     * @param {string} kind
+     * @param {object} [opts] delaySec: 何秒後に鳴らすか / durSec: スクラッチの長さ
+     */
+    playCheer(kind, { delaySec = 0, durSec = null } = {}) {
       const ctx = this.ensureContext();
       this.resume();
-      const t = ctx.currentTime + 0.02;
-      const synth = () => this.synthCheer(kind);
-      if (BeatEngine.CHEER_SPEECH[kind]) this.speakCheer(kind, synth);
+      const synth = () => this.synthCheer(kind, { delaySec, durSec });
+      if (BeatEngine.CHEER_SPEECH[kind] && delaySec <= 0) this.speakCheer(kind, synth);
       else synth();
-      void t;
     }
 
     /** フォルマント合成による声っぽい合いの手（音声合成の代替・専用音） */
-    synthCheer(kind) {
+    synthCheer(kind, { delaySec = 0, durSec = null } = {}) {
       const ctx = this.ensureContext();
-      const t = ctx.currentTime + 0.02;
+      const t = ctx.currentTime + 0.02 + Math.max(0, delaySec);
       switch (kind) {
         case 'woo': // 「フォー！」: 高く跳ね上がる母音 u→o
           this.formantVoice(t, { f0: [420, 760, 620], dur: 0.5, vol: 0.22,
@@ -291,7 +293,7 @@
               vowels: [[450, 900, 2500], [500, 950, 2500]] }));
           break;
         case 'scratch': // DJスクラッチ: ノイズ＋バンドパスを高速で上下
-          this.scratchSound(t);
+          this.scratchSound(t, durSec || 0.7);
           break;
         case 'clap':
         default: // 拍手: 短いノイズを3連打
@@ -357,9 +359,8 @@
     }
 
     /** DJスクラッチ: レコードを擦る「キュッキュッ」 */
-    scratchSound(t) {
+    scratchSound(t, dur = 0.7) {
       const ctx = this.ctx;
-      const dur = 0.7;
       // 擦る音の本体: ノイズをバンドパスで絞り、周波数を往復させる
       const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
       const data = buffer.getChannelData(0);

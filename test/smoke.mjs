@@ -30,13 +30,14 @@ server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
 
 function makeClient() {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
-  const client = { ws, messages: [], state: null, selfId: null, reactions: [] };
+  const client = { ws, messages: [], state: null, selfId: null, reactions: [], mcChanges: [] };
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw.toString());
     client.messages.push(msg);
     if (msg.type === 'state') client.state = msg.room;
     if (msg.type === 'joined') client.selfId = msg.selfId;
     if (msg.type === 'reaction') client.reactions.push(msg);
+    if (msg.type === 'mc-change') client.mcChanges.push(msg);
   });
   client.send = (obj) => ws.send(JSON.stringify(obj));
   client.waitFor = async (pred, timeoutMs = 5000) => {
@@ -108,11 +109,18 @@ try {
   a.send({ type: 'beat-start' });
   check('ビート開始が全員に配信される（未来予約）',
     await b.waitFor((c) => c.state.beat.playing && c.state.beat.startedAt > Date.now() - 1000));
+  check('ビート開始で開始スクラッチ通知が全員に届く',
+    await b.waitFor((c) => c.mcChanges.some((m) => m.reason === 'start' && m.fromId === null
+      && m.toId === a.selfId && Math.abs(m.at - c.state.beat.startedAt) < 1000))
+    && a.mcChanges.some((m) => m.reason === 'start'));
 
   // 自動交代: 1小節（1秒）+開始遅延0.2秒で B の番になる
   check('8小節相当（テストでは1小節）で自動交代する',
     await b.waitFor((c) => c.state.currentMcId === b.selfId, 4000));
   check('A側でも交代が見える', await a.waitFor((c) => c.state.currentMcId === b.selfId));
+  check('自動交代でmc-change通知が全員に届く（スクラッチ用）',
+    await b.waitFor((c) => c.mcChanges.some((m) => m.reason === 'auto' && m.fromId === a.selfId && m.toId === b.selfId))
+    && a.mcChanges.some((m) => m.reason === 'auto'));
 
   // リアクション
   b.send({ type: 'reaction', emoji: '🔥' });
@@ -124,6 +132,11 @@ try {
     && indexHtml.includes('スクラッチ'));
   check('合いの手は音声合成＋フォルマント合成', beatJs.includes('speechSynthesis') && beatJs.includes('formantVoice'));
   check('スクラッチ音生成がある', beatJs.includes('scratchSound'));
+  // MC交代スクラッチ: トグルUI・先読み予約・mc-change通知
+  const appJs = await (await fetch(`${base}/app.js`)).text();
+  check('交代スクラッチのトグルがある', indexHtml.includes('id="auto-scratch-toggle"'));
+  check('交代スクラッチの先読み予約がある', appJs.includes('scheduleAutoScratch') && appJs.includes('mc-change'));
+  check('開始スクラッチの再生処理がある', appJs.includes("msg.reason === 'start'"));
   await sleep(800); // 直前のリアクションのクールダウン明けを待つ
   const before = a.reactions.length;
   b.send({ type: 'reaction', kind: 'gaya' });
@@ -141,6 +154,27 @@ try {
   // ホストの手動交代とミュート
   a.send({ type: 'next-mc' });
   check('ホストの手動交代が効く', await b.waitFor((c) => c.state.currentMcId === a.selfId));
+  check('手動交代でもmc-change通知が届く（未来時刻指定）',
+    await b.waitFor((c) => c.mcChanges.some((m) => m.reason === 'manual' && m.at > Date.now() - 1000)));
+  // 交代スクラッチOFF: 自動交代が起きても通知が来ない／非ホストは切り替えられない
+  a.send({ type: 'auto-scratch-config', enabled: false });
+  check('ホストが交代スクラッチをOFFにできる', await b.waitFor((c) => c.state.autoScratch === false));
+  b.send({ type: 'auto-scratch-config', enabled: true });
+  await sleep(300);
+  check('非ホストは交代スクラッチを切り替えられない', b.state.autoScratch === false);
+  const mcChangeCountOff = b.mcChanges.length;
+  await sleep(1300); // 1小節=1秒なので自動交代が起きるはず
+  check('OFF中は交代してもmc-change通知が来ない', b.mcChanges.length === mcChangeCountOff);
+  // OFF中はビート開始でも開始スクラッチ通知が来ない
+  const mcChangeCountOffStart = b.mcChanges.length;
+  a.send({ type: 'beat-stop' });
+  await b.waitFor((c) => c.state.beat.playing === false);
+  a.send({ type: 'beat-start' });
+  await b.waitFor((c) => c.state.beat.playing === true);
+  await sleep(300);
+  check('OFF中はビート開始しても開始スクラッチ通知が来ない', b.mcChanges.length === mcChangeCountOffStart);
+  a.send({ type: 'auto-scratch-config', enabled: true });
+  check('ホストが交代スクラッチをONに戻せる', await b.waitFor((c) => c.state.autoScratch === true));
   a.send({ type: 'mute', targetId: b.selfId, muted: true });
   check('ホストのミュートが反映される',
     await b.waitFor((c) => c.state.participants.find((p) => p.id === b.selfId)?.mutedByHost === true));
