@@ -6,6 +6,7 @@
 
   let ws = null;
   let selfId = null;
+  let hostToken = null; // 自分のビートのアップロード認証用（ホストにだけ渡される）
   let state = null;
   let localStream = null;
   let voice = null;
@@ -17,6 +18,10 @@
   let cameraStream = null;
   let cameraOn = false;
   const videoTiles = new Map(); // participantId -> タイル要素一式（再描画で作り直さない）
+  // 自分のビート（ホストのアップロード状態）
+  let customBeatBusy = false;
+  let customBeatSelectedFile = null;
+  let customBeatUploadedKey = null; // アップロード済みファイルの識別子（再送防止）
   // MC交代スクラッチの先読み予約（自動交代用）
   let scratchTimer = null;
   let scratchScheduleKey = null;
@@ -82,6 +87,7 @@
         serverOffsetMs = msg.serverTime - (msg.t0 + t1) / 2;
       } else if (msg.type === 'joined') {
         selfId = msg.selfId;
+        hostToken = msg.hostToken || null;
         voice = new VoiceMesh({
           selfId,
           localStream,
@@ -122,6 +128,7 @@
         alert('ルームが終了しました。');
         location.href = '/';
       } else if (msg.type === 'host-transferred') {
+        hostToken = msg.hostToken || hostToken;
         alert('ホスト権限があなたに移りました。');
       } else if (msg.type === 'error') {
         setError(msg.message || 'エラーが発生しました。');
@@ -401,6 +408,39 @@
       $('bpm').value = state.beat.bpm;
       $('bpm-value').textContent = state.beat.bpm;
       $('auto-scratch-toggle').checked = state.autoScratch !== false;
+      // 自分のビート（機能フラグで丸ごと切り替え可能。将来は有料特典の判定に差し替え）
+      $('custom-beat-box').hidden = !(state.features && state.features.customBeat);
+      const customOpt = $('beat-pattern-custom');
+      customOpt.disabled = !state.beat.custom;
+      customOpt.textContent = state.beat.custom
+        ? `自分のビート: ${state.beat.custom.name}`
+        : '自分のビート（未設定）';
+      if (state.beat.pattern === 'custom' && document.activeElement !== $('custom-beat-bpm')) {
+        $('custom-beat-bpm').value = state.beat.bpm;
+      }
+      if (!customBeatBusy && state.beat.custom && !customBeatSelectedFile) {
+        $('custom-beat-status').textContent =
+          `入っているビート: ${state.beat.custom.name}（${(state.beat.custom.size / 1024 / 1024).toFixed(1)}MB）`;
+      }
+    }
+    // 今鳴っている（鳴る予定の）ビート表示＋カスタムビートの事前読み込み。
+    // 開始前に全員がダウンロード＋デコードしておくと、頭で揃って鳴りやすい
+    const beatLabels = { 'boom-bap': 'BOOM BAP', trap: 'TRAP', lofi: 'LO-FI CHILL', drill: 'DRILL' };
+    if (state.beat.pattern === 'custom' && state.beat.custom) {
+      $('beat-source-label').textContent = `🎧 自分のビート: ${state.beat.custom.name}（BPM ${state.beat.bpm}）`;
+    } else if (state.beat.custom) {
+      $('beat-source-label').textContent =
+        `ビート: ${beatLabels[state.beat.pattern] || state.beat.pattern}（自分のビート「${state.beat.custom.name}」も入っています）`;
+    } else {
+      $('beat-source-label').textContent = `ビート: ${beatLabels[state.beat.pattern] || state.beat.pattern}`;
+    }
+    if (state.beat.custom && beatEngine.customBeatId !== state.beat.custom.id
+      && beatEngine.customLoadingId !== state.beat.custom.id) {
+      beatEngine.loadCustomBeat(state.beat.custom.url, state.beat.custom.id).catch(() => {
+        if (state.beat.pattern === 'custom') {
+          $('beat-source-label').textContent = '⚠ 自分のビートを読み込めませんでした。画面をタップするか、再読み込みしてください';
+        }
+      });
     }
 
     const ul = $('participants');
@@ -655,6 +695,89 @@
   $('beat-pattern').onchange = (e) => send({ type: 'beat-config', pattern: e.target.value });
   $('bpm').oninput = (e) => { $('bpm-value').textContent = e.target.value; };
   $('bpm').onchange = (e) => send({ type: 'beat-config', bpm: Number(e.target.value) });
+
+  /**
+   * 自分のビートを入れる（ホストのみ）。
+   * ファイルを選んで「このビートで開始」を押すと、アップロードしてから
+   * BPM付きで開始をサーバーへ送る。全員がダウンロード＋デコードする
+   * 猶予として、開始は少し未来に予約される（サーバー側）。
+   * 将来の有料化では、ここの入口とサーバー側の機能フラグで出し分ける。
+   */
+  const CUSTOM_BEAT_MAX_BYTES = 20 * 1024 * 1024;
+  const CUSTOM_BEAT_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.flac', '.webm'];
+  function customBeatFileKey(file) { return `${file.name}:${file.size}:${file.lastModified}`; }
+  function uploadCustomBeat(file) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/rooms/${encodeURIComponent(state.code)}/custom-beat`);
+      xhr.setRequestHeader('X-Host-Token', hostToken || '');
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      if (file.type) xhr.setRequestHeader('Content-Type', file.type);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          $('custom-beat-status').textContent =
+            `アップロード中… ${Math.round((e.loaded / e.total) * 100)}%`;
+        }
+      };
+      xhr.onload = () => {
+        let body = null;
+        try { body = JSON.parse(xhr.responseText); } catch { /* JSONでなければ下で扱う */ }
+        if (xhr.status >= 200 && xhr.status < 300 && body && body.ok) resolve(body);
+        else reject(new Error((body && body.message) || `アップロードに失敗しました（${xhr.status}）`));
+      };
+      xhr.onerror = () => reject(new Error('アップロードに失敗しました。通信を確認してください。'));
+      xhr.send(file);
+    });
+  }
+  $('custom-beat-file').onchange = (e) => {
+    const file = e.target.files && e.target.files[0];
+    customBeatSelectedFile = file || null;
+    if (!file) return;
+    const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+    if (!CUSTOM_BEAT_EXTS.includes(ext)) {
+      $('custom-beat-status').textContent = '対応形式は mp3 / wav / m4a / aac / ogg / flac / webm です。';
+      customBeatSelectedFile = null;
+      e.target.value = '';
+      return;
+    }
+    if (file.size > CUSTOM_BEAT_MAX_BYTES) {
+      $('custom-beat-status').textContent =
+        `ファイルが大きすぎます（${(file.size / 1024 / 1024).toFixed(1)}MB / 上限20MB）。`;
+      customBeatSelectedFile = null;
+      e.target.value = '';
+      return;
+    }
+    $('custom-beat-status').textContent =
+      `選択中: ${file.name}（${(file.size / 1024 / 1024).toFixed(1)}MB）。「このビートで開始」を押してください`;
+  };
+  $('custom-beat-start').onclick = async () => {
+    if (customBeatBusy || !state) return;
+    beatEngine.unlock();
+    const bpm = Math.min(200, Math.max(50, Math.round(Number($('custom-beat-bpm').value)) || 90));
+    $('custom-beat-bpm').value = bpm;
+    const file = customBeatSelectedFile;
+    const alreadyUploaded = file && customBeatUploadedKey === customBeatFileKey(file) && state.beat.custom;
+    if (!file && !state.beat.custom) {
+      $('custom-beat-status').textContent = '先にビートのファイルを選んでください。';
+      return;
+    }
+    customBeatBusy = true;
+    $('custom-beat-start').disabled = true;
+    try {
+      if (file && !alreadyUploaded) {
+        $('custom-beat-status').textContent = 'アップロード中… 0%';
+        await uploadCustomBeat(file);
+        customBeatUploadedKey = customBeatFileKey(file);
+      }
+      $('custom-beat-status').textContent = '全員に配っています。まもなく始まります…';
+      send({ type: 'custom-beat-start', bpm });
+    } catch (err) {
+      $('custom-beat-status').textContent = err.message || 'アップロードに失敗しました。';
+    } finally {
+      customBeatBusy = false;
+      $('custom-beat-start').disabled = false;
+    }
+  };
   // 合いの手（ガヤ）: 連打対策にクライアント側でも短いクールダウンを入れる
   let lastCheerAt = 0;
   document.querySelectorAll('.reaction-buttons button').forEach((btn) => {

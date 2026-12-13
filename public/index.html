@@ -81,6 +81,7 @@
     <div class="bar-display">
       <div id="bar-count" class="bar-count">小節 — / 8</div>
       <div id="beat-dots" class="beat-dots"><span></span><span></span><span></span><span></span></div>
+      <div id="beat-source-label" class="conn-status"></div>
     </div>
 
     <div id="reactions" class="reactions" aria-live="polite"></div>
@@ -108,8 +109,23 @@
           <option value="trap">TRAP</option>
           <option value="lofi">LO-FI CHILL</option>
           <option value="drill">DRILL</option>
+          <option value="custom" id="beat-pattern-custom" disabled>自分のビート（未設定）</option>
         </select>
       </label>
+      <!-- 自分のビート（将来は有料特典予定。今はテストのため誰でも使える） -->
+      <div id="custom-beat-box" class="custom-beat-box" hidden>
+        <label class="field">
+          <span>自分のビートを入れる（mp3 / wav / m4a 等・20MBまで）</span>
+          <input id="custom-beat-file" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.flac,.webm">
+        </label>
+        <label class="field">
+          <span>このビートのBPM（8小節交代の計算に使います）</span>
+          <input id="custom-beat-bpm" type="number" min="50" max="200" step="1" value="90" inputmode="numeric">
+        </label>
+        <button id="custom-beat-start" class="primary">このビートで開始</button>
+        <div id="custom-beat-status" class="conn-status"></div>
+        <p class="record-note">自分のビートか、許可のある音源だけ入れてください。入れた音源はこのルームの参加者全員に届き、ルームが終わると削除されます。ループ再生されるので、きれいに回る長さ（例: 4小節・8小節）のファイルがおすすめです。</p>
+      </div>
       <label class="field">
         <span>自動スクラッチ</span>
         <input id="auto-scratch-toggle" type="checkbox" checked> 開始・交代のときに自動で入れる

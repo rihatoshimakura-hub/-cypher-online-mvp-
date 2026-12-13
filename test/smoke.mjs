@@ -23,6 +23,8 @@ const server = spawn('node', ['server.js'], {
     PORT: String(PORT),
     CYPHER_BARS_PER_TURN: '1', // テスト用に1小節で交代
     BEAT_START_DELAY_MS: '200',
+    CUSTOM_BEAT_START_DELAY_MS: '300',
+    CUSTOM_BEAT_MAX_BYTES: '1048576', // テスト用に上限1MB
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -30,12 +32,13 @@ server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
 
 function makeClient() {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
-  const client = { ws, messages: [], state: null, selfId: null, reactions: [], mcChanges: [] };
+  const client = { ws, messages: [], state: null, selfId: null, hostToken: null, reactions: [], mcChanges: [] };
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw.toString());
     client.messages.push(msg);
     if (msg.type === 'state') client.state = msg.room;
-    if (msg.type === 'joined') client.selfId = msg.selfId;
+    if (msg.type === 'joined') { client.selfId = msg.selfId; client.hostToken = msg.hostToken; }
+    if (msg.type === 'host-transferred' && msg.hostToken) client.hostToken = msg.hostToken;
     if (msg.type === 'reaction') client.reactions.push(msg);
     if (msg.type === 'mc-change') client.mcChanges.push(msg);
   });
@@ -229,6 +232,74 @@ try {
     && appJs.includes("setAttribute('playsinline'")
     && appJs.includes('loadedmetadata'));
 
+  // 自分のビート（ホストのアップロード→全員へ配信→同期ループ再生）
+  check('自分のビートのUIと注意表示がある', indexHtml.includes('id="custom-beat-file"')
+    && indexHtml.includes('id="custom-beat-bpm"') && indexHtml.includes('このビートで開始')
+    && indexHtml.includes('自分のビートか、許可のある音源だけ入れてください'));
+  check('カスタムビートはデコードしてループ再生し録音経路(master)を通る',
+    beatJs.includes('loadCustomBeat') && beatJs.includes('decodeAudioData')
+    && beatJs.includes('src.loop = true') && beatJs.includes('syncCustomBeat')
+    && appJs.includes('uploadCustomBeat') && appJs.includes('custom-beat-start'));
+  check('機能フラグがstateで共有される（有料化の土台）',
+    b.state.features && b.state.features.customBeat === true);
+  check('ホストにだけアップロード用トークンが渡る', Boolean(a.hostToken) && !b.hostToken);
+  // 最小のWAV（無音0.1秒）を生成
+  const makeWav = () => {
+    const sampleRate = 8000; const samples = 800;
+    const buf = Buffer.alloc(44 + samples * 2);
+    buf.write('RIFF', 0); buf.writeUInt32LE(36 + samples * 2, 4); buf.write('WAVE', 8);
+    buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(1, 22); buf.writeUInt32LE(sampleRate, 24);
+    buf.writeUInt32LE(sampleRate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+    buf.write('data', 36); buf.writeUInt32LE(samples * 2, 40);
+    return buf;
+  };
+  const wav = makeWav();
+  const uploadBeat = (token, filename, body, contentType) => fetch(`${base}/api/rooms/${code}/custom-beat`, {
+    method: 'POST',
+    headers: {
+      'X-Host-Token': token || '',
+      'X-File-Name': encodeURIComponent(filename),
+      'Content-Type': contentType,
+    },
+    body,
+  });
+  const badTokenRes = await uploadBeat('wrong-token', 'beat.wav', wav, 'audio/wav');
+  check('ホスト以外（トークン不一致）はアップロードできない', badTokenRes.status === 403);
+  const badTypeRes = await uploadBeat(a.hostToken, 'beat.txt', wav, 'text/plain');
+  check('対応外の形式は拒否される', badTypeRes.status === 415);
+  const fakeRes = await uploadBeat(a.hostToken, 'beat.mp3', Buffer.from('not audio at all........'), 'audio/mpeg');
+  check('中身が音声でないファイルは拒否される（マジックバイト検証）', fakeRes.status === 415);
+  const bigRes = await uploadBeat(a.hostToken, 'beat.wav', Buffer.alloc(1048577), 'audio/wav');
+  check('サイズ上限を超えたら拒否される', bigRes.status === 413);
+  const upRes = await uploadBeat(a.hostToken, 'my beat.wav', wav, 'audio/wav');
+  const upBody = await upRes.json();
+  check('ホストが自分のビートをアップロードできる', upRes.ok && upBody.ok && upBody.custom.size === wav.length);
+  check('アップロードが全員に共有される（事前読み込み用）',
+    await b.waitFor((c) => c.state.beat.custom && c.state.beat.custom.name === 'my beat.wav'
+      && c.state.beat.custom.url.includes('/custom-beat/')));
+  const dlRes = await fetch(`${base}${b.state.beat.custom.url}`);
+  const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+  check('参加者がカスタムビートをダウンロードできる', dlRes.ok && dlBuf.equals(wav));
+  const dlBadRes = await fetch(`${base}/api/rooms/${code}/custom-beat/${'0'.repeat(32)}`);
+  check('推測したidではダウンロードできない', dlBadRes.status === 404);
+  // このビートで開始（BPM入力が8小節交代の計算に使われる）
+  const mcStartBefore = b.mcChanges.filter((m) => m.reason === 'start').length;
+  a.send({ type: 'custom-beat-start', bpm: 120 });
+  check('自分のビートで開始できBPMが反映される',
+    await b.waitFor((c) => c.state.beat.pattern === 'custom' && c.state.beat.playing
+      && c.state.beat.bpm === 120 && c.state.beat.startedAt > Date.now() - 1000));
+  check('カスタムビート開始でも開始スクラッチ通知が届く',
+    await b.waitFor((c) => c.mcChanges.filter((m) => m.reason === 'start').length > mcStartBefore));
+  // 内蔵ビートへ切り替え戻し
+  a.send({ type: 'beat-config', pattern: 'lofi', bpm: 80 });
+  check('内蔵ビートへ切り替え戻せる',
+    await b.waitFor((c) => c.state.beat.pattern === 'lofi' && c.state.beat.bpm === 80
+      && c.state.beat.custom && c.state.beat.custom.name === 'my beat.wav'));
+  a.send({ type: 'beat-config', pattern: 'custom', bpm: 120 });
+  check('ビート選択から自分のビートへ切り替えられる',
+    await b.waitFor((c) => c.state.beat.pattern === 'custom' && c.state.beat.bpm === 120));
+
   // シグナリング中継
   a.send({ type: 'signal', to: b.selfId, data: { kind: 'offer', sdp: 'dummy' } });
   check('WebRTCシグナリングが中継される',
@@ -239,6 +310,7 @@ try {
   check('ホストがビートを停止できる', await b.waitFor((c) => c.state.beat.playing === false));
   a.ws.close();
   check('ホスト退室でBに権限が移る', await b.waitFor((c) => c.state.hostId === b.selfId));
+  check('ホスト交代でアップロード用トークンも移る', await b.waitFor((c) => Boolean(c.hostToken)));
   b.ws.close();
 } finally {
   server.kill();

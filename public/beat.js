@@ -41,6 +41,14 @@
       this.scheduleKey = null;
       this.lastResumeAt = 0;
       this.recordingMode = false; // 録音中は合いの手を合成音にして録音ミックスへ入れる
+      // 自分のビート（ホストがアップロードした音源）
+      this.customBuffer = null;   // デコード済み AudioBuffer
+      this.customBeatId = null;   // customBuffer に対応するビートid
+      this.customLoadingId = null;
+      this.customLoadPromise = null;
+      this.customSource = null;   // 再生中の AudioBufferSourceNode
+      this.lastSyncBeat = null;   // デコード完了後に再同期するための控え
+      this.lastSyncServerNow = null;
     }
 
     /**
@@ -135,15 +143,45 @@
     }
 
     /**
-     * @param {object} beat {pattern,bpm,playing,startedAt} startedAt はサーバー時刻(ms)
+     * 自分のビートをダウンロードしてデコードする（事前読み込み用）。
+     * 同じidなら再取得しない。失敗したら例外を投げる（呼び出し側で表示）。
+     */
+    loadCustomBeat(url, id) {
+      if (this.customBeatId === id && this.customBuffer) return Promise.resolve(this.customBuffer);
+      if (this.customLoadingId === id && this.customLoadPromise) return this.customLoadPromise;
+      const ctx = this.ensureContext();
+      this.customLoadingId = id;
+      this.customLoadPromise = (async () => {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`custom beat download failed: ${res.status}`);
+        const data = await res.arrayBuffer();
+        // decodeAudioData は渡したバッファを detach するのでコピーを渡す
+        const buffer = await ctx.decodeAudioData(data.slice(0));
+        this.customBuffer = buffer;
+        this.customBeatId = id;
+        return buffer;
+      })();
+      // 失敗時は次回また試せるように状態を戻す
+      this.customLoadPromise.catch(() => {
+        if (this.customLoadingId === id) { this.customLoadingId = null; this.customLoadPromise = null; }
+      });
+      return this.customLoadPromise;
+    }
+
+    /**
+     * @param {object} beat {pattern,bpm,playing,startedAt,custom} startedAt はサーバー時刻(ms)
      * @param {() => number} serverNow 推定サーバー現在時刻(ms)
      */
     sync(beat, serverNow) {
-      const key = beat.playing ? [beat.pattern, beat.bpm, beat.startedAt].join(':') : 'stopped';
+      this.lastSyncBeat = beat;
+      this.lastSyncServerNow = serverNow;
+      const customId = beat.pattern === 'custom' && beat.custom ? beat.custom.id : '';
+      const key = beat.playing ? [beat.pattern, beat.bpm, beat.startedAt, customId].join(':') : 'stopped';
       if (key === this.scheduleKey) return;
       this.scheduleKey = key;
       this.stopScheduler();
       if (!beat.playing || !beat.startedAt) return;
+      if (beat.pattern === 'custom') { this.syncCustomBeat(beat, serverNow); return; }
       const ctx = this.ensureContext();
       const pattern = PATTERNS[beat.pattern] || PATTERNS['boom-bap'];
       const stepSec = 60 / beat.bpm / 4;
@@ -176,9 +214,65 @@
       tick();
       this.timer = setInterval(tick, 40);
     }
+    /**
+     * 自分のビートの同期ループ再生。
+     * 内蔵ビートと同じくサーバー時刻基準の開始時刻に合わせて各自ローカル再生する。
+     * 開始時刻が既に過ぎていたら、経過分だけ進めた位置から合流する。
+     * 出力は master 経由なので録音ミックスにも入り、合いの手・スクラッチとも重なる。
+     */
+    syncCustomBeat(beat, serverNow) {
+      const ctx = this.ensureContext();
+      const custom = beat.custom;
+      if (!custom) return;
+      if (this.customBeatId !== custom.id || !this.customBuffer) {
+        // まだダウンロード/デコードできていない。終わったら現在の状態で再同期する
+        this.loadCustomBeat(custom.url, custom.id).then(() => {
+          if (this.lastSyncBeat && this.lastSyncBeat.playing
+            && this.lastSyncBeat.pattern === 'custom'
+            && this.lastSyncBeat.custom && this.lastSyncBeat.custom.id === custom.id) {
+            this.scheduleKey = null; // 強制再スケジュール
+            this.sync(this.lastSyncBeat, this.lastSyncServerNow);
+          }
+        }).catch(() => { /* 読めない端末は無音。ホスト側の表示で気づけるようにする */ });
+        return;
+      }
+      const buffer = this.customBuffer;
+      const barSec = (4 * 60) / beat.bpm;
+      // ループ長が小節の整数倍に近ければ、そこへ揃えてグリッドからずれないようにする
+      // （mp3のエンコード遅延・無音パディング対策。大きく違う場合はファイル通り）
+      let loopDur = buffer.duration;
+      const bars = Math.round(buffer.duration / barSec);
+      if (bars >= 1 && Math.abs(bars * barSec - buffer.duration) <= 0.3) loopDur = bars * barSec;
+
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.loop = true;
+      src.loopStart = 0;
+      src.loopEnd = loopDur;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.9;
+      src.connect(gain).connect(this.master);
+
+      const startCtxTime = ctx.currentTime + (beat.startedAt - serverNow()) / 1000;
+      if (startCtxTime >= ctx.currentTime) {
+        src.start(startCtxTime, 0); // 未来予約: 全員で頭から合わせる
+      } else {
+        const offset = (ctx.currentTime - startCtxTime) % loopDur;
+        src.start(ctx.currentTime + 0.05, offset); // 途中合流
+      }
+      this.customSource = src;
+      // 割り込み（interrupted）からの復帰を定期的に試みる
+      this.timer = setInterval(() => { if (ctx.state !== 'running') this.resume(); }, 1000);
+    }
+
     stopScheduler() {
       if (this.timer) clearInterval(this.timer);
       this.timer = null;
+      if (this.customSource) {
+        try { this.customSource.stop(); } catch { /* 既に止まっている */ }
+        try { this.customSource.disconnect(); } catch { /* noop */ }
+        this.customSource = null;
+      }
     }
     playStep(pattern, i, t) {
       const ctx = this.ctx;

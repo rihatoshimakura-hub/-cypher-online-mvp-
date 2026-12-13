@@ -25,6 +25,29 @@ const BARS_PER_TURN = Number(process.env.CYPHER_BARS_PER_TURN || 8);
 const BEAT_START_DELAY_MS = Number(process.env.BEAT_START_DELAY_MS || 2000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const BEAT_PATTERNS = ['boom-bap', 'trap', 'lofi', 'drill'];
+/**
+ * 機能フラグ。将来「自分のビート」はホスト向け有料特典にする予定なので、
+ * 環境変数 CUSTOM_BEAT=false で丸ごと無効化できる構造にしておく。
+ * 有料化時はここを「ホストが有料プランかどうか」の判定に差し替える。
+ */
+const FEATURES = {
+  customBeat: process.env.CUSTOM_BEAT !== 'false',
+};
+const CUSTOM_BEAT_MAX_BYTES = Number(process.env.CUSTOM_BEAT_MAX_BYTES || 20 * 1024 * 1024); // 20MB
+// カスタムビートは全員がダウンロード＋デコードしてから鳴らすため、
+// 内蔵ビートより開始までの猶予を長めに取る
+const CUSTOM_BEAT_START_DELAY_MS = Number(process.env.CUSTOM_BEAT_START_DELAY_MS || 4000);
+// 許可する音声形式（拡張子 -> Content-Type候補）。中身はマジックバイトでも検証する
+const CUSTOM_BEAT_TYPES = {
+  '.mp3': ['audio/mpeg', 'audio/mp3'],
+  '.wav': ['audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave'],
+  '.m4a': ['audio/mp4', 'audio/x-m4a', 'audio/m4a'],
+  '.aac': ['audio/aac', 'audio/x-aac'],
+  '.ogg': ['audio/ogg'],
+  '.oga': ['audio/ogg'],
+  '.flac': ['audio/flac', 'audio/x-flac'],
+  '.webm': ['audio/webm'],
+};
 // 合いの手（ガヤ）: kind -> 表示。音はクライアント側で kind ごとに生成する
 const REACTIONS = {
   woo: { emoji: '🙌', label: 'フォー！' },
@@ -61,6 +84,8 @@ function createRoom() {
     expiresAt: now + ROOM_TTL_MS,
     emptySince: now,
     hostId: null,
+    // アップロード認証用トークン（ホスト本人にだけWSで渡す。ホスト交代でも同じ値）
+    hostToken: crypto.randomBytes(24).toString('hex'),
     participants: new Map(), // id -> {id,name,joinedAt,mutedByHost,ws}
     queue: [],               // participant ids（入った順）
     currentMcId: null,
@@ -68,6 +93,10 @@ function createRoom() {
     turnSeq: 0,              // MC交代の通し番号（スクラッチ二重再生防止）
     autoScratch: true,       // MC交代時の自動スクラッチ（ホストが切替可）
     beat: { pattern: 'boom-bap', bpm: 90, playing: false, startedAt: null },
+    // 自分のビート（ホストがアップロード）。ルーム単位でメモリに一時保存し、
+    // ルーム終了・期限切れ・全員退室で削除する。1ルーム1ファイル（差し替え式）
+    customBeat: null, // {id,name,size,contentType,data:Buffer,uploadedAt}
+    customBeatUploading: false,
   };
   rooms.set(room.code, room);
   return room;
@@ -108,7 +137,19 @@ function publicState(room) {
       turnStartBar: room.turnStartBar,
       turnSeq: room.turnSeq,
       autoScratch: room.autoScratch,
-      beat: { ...room.beat },
+      features: { ...FEATURES },
+      beat: {
+        ...room.beat,
+        // カスタムビートのメタ情報（音声データ自体はHTTPで配る）。
+        // id は推測困難なランダム値で、参加者だけが state 経由で知る
+        custom: room.customBeat ? {
+          id: room.customBeat.id,
+          name: room.customBeat.name,
+          size: room.customBeat.size,
+          contentType: room.customBeat.contentType,
+          url: `/api/rooms/${room.code}/custom-beat/${room.customBeat.id}`,
+        } : null,
+      },
     },
   };
 }
@@ -167,6 +208,12 @@ function tickRooms() {
 }
 setInterval(tickRooms, 100).unref();
 
+/** カスタムビートの削除（ルーム終了・期限切れ・全員退室時） */
+function deleteCustomBeat(room) {
+  room.customBeat = null;
+  if (room.beat.pattern === 'custom') room.beat.pattern = 'boom-bap';
+}
+
 /** 有効期限切れ・空ルームの掃除 */
 function cleanupRooms() {
   const now = Date.now();
@@ -179,6 +226,7 @@ function cleanupRooms() {
         send(p.ws, { type: 'room-closed', reason: expired ? 'expired' : 'empty' });
         try { p.ws.close(); } catch { /* noop */ }
       }
+      deleteCustomBeat(room);
       rooms.delete(code);
     }
   }
@@ -201,13 +249,14 @@ function removeParticipant(room, participantId) {
   if (room.hostId === participantId) {
     const rest = [...room.participants.values()].sort((a, b) => a.joinedAt - b.joinedAt);
     room.hostId = rest.length ? rest[0].id : null;
-    if (rest.length) send(rest[0].ws, { type: 'host-transferred' });
+    if (rest.length) send(rest[0].ws, { type: 'host-transferred', hostToken: room.hostToken });
   }
   if (room.participants.size === 0) {
     room.emptySince = Date.now();
     room.beat.playing = false;
     room.beat.startedAt = null;
     room.currentMcId = null;
+    deleteCustomBeat(room); // 全員退室したらアップロードされた音源は残さない
   }
 }
 
@@ -218,6 +267,108 @@ const MIME = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
 };
+/** 音声ファイルのマジックバイト検証（拡張子・Content-Typeの詐称対策） */
+function sniffAudioType(buf) {
+  if (buf.length < 12) return null;
+  const ascii = (start, len) => buf.toString('ascii', start, start + len);
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') return '.wav';
+  if (ascii(0, 3) === 'ID3' || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) return '.mp3'; // ID3 / MP3フレーム同期
+  if (ascii(4, 4) === 'ftyp') return '.m4a'; // M4A/MP4コンテナ
+  if (ascii(0, 4) === 'OggS') return '.ogg';
+  if (ascii(0, 4) === 'fLaC') return '.flac';
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return '.webm'; // EBML
+  if (ascii(0, 4) === 'ADIF') return '.aac';
+  return null;
+}
+
+function jsonError(res, status, code, message) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ error: code, message }));
+}
+
+/**
+ * 自分のビートのアップロード。
+ * ホストだけ（X-Host-Token 認証）、形式・サイズ検証つき、ルーム単位で
+ * メモリに一時保存する。差し替え時は古いファイルを捨てる。
+ */
+function handleCustomBeatUpload(req, res, code) {
+  if (!FEATURES.customBeat) return jsonError(res, 403, 'feature-disabled', 'この機能は現在使えません。');
+  const room = rooms.get(code);
+  if (!room || Date.now() > room.expiresAt) return jsonError(res, 404, 'room-not-found', 'ルームが見つかりません。');
+  const token = String(req.headers['x-host-token'] || '');
+  const tokenOk = token.length === room.hostToken.length
+    && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(room.hostToken));
+  if (!tokenOk) return jsonError(res, 403, 'host-only', 'ホストだけがビートを入れられます。');
+  if (room.customBeatUploading) return jsonError(res, 409, 'uploading', 'アップロード中です。少し待ってください。');
+
+  let rawName = '';
+  try { rawName = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { rawName = ''; }
+  const name = path.basename(rawName).replace(/[ -]/g, '').slice(0, 100) || 'custom-beat';
+  const ext = path.extname(name).toLowerCase();
+  const allowedTypes = CUSTOM_BEAT_TYPES[ext];
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (!allowedTypes) {
+    return jsonError(res, 415, 'bad-type', '対応形式は mp3 / wav / m4a / aac / ogg / flac / webm です。');
+  }
+  // ブラウザが形式を付けられない場合（application/octet-stream等）は
+  // マジックバイト検証に委ね、明らかな不一致だけ弾く
+  if (contentType && contentType !== 'application/octet-stream' && !allowedTypes.includes(contentType)) {
+    return jsonError(res, 415, 'bad-type', 'ファイル形式が拡張子と一致しません。');
+  }
+  const declared = Number(req.headers['content-length'] || 0);
+  if (declared > CUSTOM_BEAT_MAX_BYTES) {
+    return jsonError(res, 413, 'too-large', `ファイルが大きすぎます（上限${Math.round(CUSTOM_BEAT_MAX_BYTES / 1024 / 1024)}MB）。`);
+  }
+
+  room.customBeatUploading = true;
+  const chunks = [];
+  let total = 0;
+  let rejected = false;
+  req.on('data', (chunk) => {
+    if (rejected) return;
+    total += chunk.length;
+    if (total > CUSTOM_BEAT_MAX_BYTES) {
+      rejected = true;
+      room.customBeatUploading = false;
+      jsonError(res, 413, 'too-large', `ファイルが大きすぎます（上限${Math.round(CUSTOM_BEAT_MAX_BYTES / 1024 / 1024)}MB）。`);
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    room.customBeatUploading = false;
+    if (rejected) return;
+    const data = Buffer.concat(chunks);
+    if (data.length === 0) return jsonError(res, 400, 'empty', 'ファイルが空です。');
+    const sniffed = sniffAudioType(data);
+    // mp3/aac はフレーム同期が似るため同系統として許容する
+    const family = (e) => (e === '.mp3' || e === '.aac' ? 'mpeg-audio' : e === '.oga' ? '.ogg' : e);
+    if (!sniffed || family(sniffed) !== family(ext)) {
+      return jsonError(res, 415, 'bad-type', '音声ファイルとして読み取れませんでした。形式を確認してください。');
+    }
+    if (!rooms.has(code)) return jsonError(res, 404, 'room-not-found', 'ルームが終了しました。');
+    room.customBeat = {
+      id: crypto.randomBytes(16).toString('hex'),
+      name,
+      size: data.length,
+      contentType: allowedTypes[0],
+      data,
+      uploadedAt: Date.now(),
+    };
+    broadcastState(room); // 全員が事前にダウンロード・デコードできるように知らせる
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({
+      ok: true,
+      custom: {
+        id: room.customBeat.id, name, size: data.length,
+        url: `/api/rooms/${room.code}/custom-beat/${room.customBeat.id}`,
+      },
+    }));
+  });
+  req.on('error', () => { room.customBeatUploading = false; });
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/healthz' || url.pathname === '/api/health') {
@@ -231,6 +382,28 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify(room
       ? { exists: true, code: room.code, participants: room.participants.size, maxParticipants: MAX_PARTICIPANTS, expiresAt: room.expiresAt }
       : { exists: false }));
+  }
+  // 自分のビート: ダウンロード（参加者だけが state 経由で知るランダムid必須）
+  const customBeatGet = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]{4,12})\/custom-beat\/([a-f0-9]{16,64})$/);
+  if (customBeatGet && req.method === 'GET') {
+    const room = rooms.get(customBeatGet[1].toUpperCase());
+    const beat = room && room.customBeat;
+    if (!beat || beat.id !== customBeatGet[2] || Date.now() > room.expiresAt) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'not-found' }));
+    }
+    res.writeHead(200, {
+      'Content-Type': beat.contentType,
+      'Content-Length': beat.data.length,
+      'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(beat.name)}`,
+      'Cache-Control': 'private, no-store',
+    });
+    return res.end(beat.data);
+  }
+  // 自分のビート: アップロード（ホストのみ。X-Host-Token で認証）
+  const customBeatPost = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]{4,12})\/custom-beat$/);
+  if (customBeatPost && req.method === 'POST') {
+    return handleCustomBeatUpload(req, res, customBeatPost[1].toUpperCase());
   }
   const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
   const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
@@ -280,7 +453,11 @@ wss.on('connection', (ws) => {
       if (!room.hostId) room.hostId = participant.id;
       me = { id: participant.id, room };
       clearTimeout(joinTimeout);
-      send(ws, { type: 'joined', selfId: participant.id, isHost: room.hostId === participant.id });
+      send(ws, {
+        type: 'joined', selfId: participant.id, isHost: room.hostId === participant.id,
+        // アップロード認証用。ホスト本人にだけ渡す
+        hostToken: room.hostId === participant.id ? room.hostToken : null,
+      });
       broadcastState(room);
       return;
     }
@@ -315,8 +492,12 @@ wss.on('connection', (ws) => {
       }
       case 'beat-start':
         if (!hostOnly()) break;
+        if (room.beat.pattern === 'custom' && (!FEATURES.customBeat || !room.customBeat)) {
+          room.beat.pattern = 'boom-bap'; // 音源が無いまま無音で始まらないように
+        }
         room.beat.playing = true;
-        room.beat.startedAt = Date.now() + BEAT_START_DELAY_MS; // 未来に予約して全員で合わせる
+        room.beat.startedAt = Date.now() // 未来に予約して全員で合わせる
+          + (room.beat.pattern === 'custom' ? CUSTOM_BEAT_START_DELAY_MS : BEAT_START_DELAY_MS);
         room.turnStartBar = 0;
         if (room.queue.length && !room.queue.includes(room.currentMcId)) room.currentMcId = room.queue[0];
         broadcastState(room);
@@ -332,12 +513,32 @@ wss.on('connection', (ws) => {
       case 'beat-config': {
         if (!hostOnly()) break;
         if (BEAT_PATTERNS.includes(msg.pattern)) room.beat.pattern = msg.pattern;
+        else if (msg.pattern === 'custom' && FEATURES.customBeat && room.customBeat) room.beat.pattern = 'custom';
         if (msg.bpm !== undefined) room.beat.bpm = clampBpm(msg.bpm);
         if (room.beat.playing) { // 変更は少し未来の小節頭から全員で再開
-          room.beat.startedAt = Date.now() + BEAT_START_DELAY_MS;
+          room.beat.startedAt = Date.now()
+            + (room.beat.pattern === 'custom' ? CUSTOM_BEAT_START_DELAY_MS : BEAT_START_DELAY_MS);
           room.turnStartBar = 0;
         }
         broadcastState(room);
+        break;
+      }
+      case 'custom-beat-start': {
+        // 「このビートで開始」: 自分のビート＋入力BPMで、未来予約して全員で合わせる
+        if (!hostOnly()) break;
+        if (!FEATURES.customBeat || !room.customBeat) {
+          send(ws, { type: 'error', code: 'no-custom-beat', message: '先に自分のビートを入れてください。' });
+          break;
+        }
+        room.beat.pattern = 'custom';
+        if (msg.bpm !== undefined) room.beat.bpm = clampBpm(msg.bpm);
+        room.beat.playing = true;
+        // 全員のダウンロード＋デコード猶予のため内蔵ビートより長めに未来予約
+        room.beat.startedAt = Date.now() + CUSTOM_BEAT_START_DELAY_MS;
+        room.turnStartBar = 0;
+        if (room.queue.length && !room.queue.includes(room.currentMcId)) room.currentMcId = room.queue[0];
+        broadcastState(room);
+        notifyMcChange(room, { fromId: null, toId: room.currentMcId, at: room.beat.startedAt, reason: 'start' });
         break;
       }
       case 'next-mc': {

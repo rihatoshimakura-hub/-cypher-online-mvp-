@@ -10,7 +10,12 @@ html,body { margin:0; background:var(--bg); color:var(--text); font-family: syst
 .tagline { color:var(--muted); margin:0 0 24px; }
 .field { display:block; margin:14px 0; }
 .field span { display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }
-input[type=text], select { width:100%; padding:14px; font-size:17px; border-radius:12px; border:1px solid #333; background:var(--card); color:var(--text); }
+input[type=text], input[type=number], select { width:100%; padding:14px; font-size:17px; border-radius:12px; border:1px solid #333; background:var(--card); color:var(--text); }
+input[type=file] { width:100%; padding:12px; font-size:15px; border-radius:12px; border:1px dashed #444; background:transparent; color:var(--text); }
+.custom-beat-box { border-top:1px solid #333; margin-top:16px; padding-top:6px; }
+.custom-beat-box button { width:100%; }
+#custom-beat-status { margin-top:8px; min-height:1.4em; }
+#beat-source-label { margin-top:6px; }
 input[type=range] { width:100%; }
 button { font-size:16px; padding:12px 16px; border-radius:12px; border:1px solid #333; background:var(--card); color:var(--text); cursor:pointer; }
 button:active { transform:scale(.98); }
