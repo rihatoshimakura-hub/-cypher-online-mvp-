@@ -161,8 +161,9 @@ try {
   check('スクラッチはフル版約1.7秒・短い往復8回＋最後の長めの擦り',
     beatJs.includes('SCRATCH_FULL_DUR = 1.7') && beatJs.includes('strokeCount = full ? 8')
     && beatJs.includes('finalDur = full ? 0.45'));
-  check('スクラッチは低く太いフォルマント＋針擦れ・レコードノイズ合成',
-    beatJs.includes('210') && beatJs.includes('520') && beatJs.includes('クロスフェーダー・ゲート')
+  check('スクラッチは低音寄り（120↔300Hz）フォルマント＋針擦れ・レコードノイズ合成',
+    beatJs.includes('const low = 120') && beatJs.includes('const high = 300')
+    && beatJs.includes('クロスフェーダー・ゲート')
     && beatJs.includes('レコードノイズ') && beatJs.includes('out.connect(this.master)'));
   // MC交代スクラッチ: トグルUI・先読み予約・mc-change通知
   const appJs = await (await fetch(`${base}/app.js`)).text();
