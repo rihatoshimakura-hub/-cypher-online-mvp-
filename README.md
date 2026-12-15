@@ -18,12 +18,9 @@
 
 ## 音源クレジット
 
-- 自動スクラッチ: "DJ Scratching a record" by florianreichelt
-  （https://freesound.org/people/florianreichelt/sounds/683321/ ）
-  ライセンスは CC0 1.0（https://creativecommons.org/publicdomain/zero/1.0/ ）。
-  元音源の一部を切り取り、正規化・フェード加工して `public/cheers.js` に
-  base64で埋め込んでいます。CC0のためクレジット表記は任意ですが、出典として残します。
-- 合いの手「フォー！」「Yeah!」「skrrr」は本人の声の録音です。
+- 合いの手「フォー！」「Yeah!」「skrrr」は本人の声の録音です
+  （`public/cheers.js` にbase64で埋め込み）。
+- 自動スクラッチ（開始・MC交代）はWeb Audioの合成音です（外部音源は使っていません）。
 
 ## ローカル起動
 
