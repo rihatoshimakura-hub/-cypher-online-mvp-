@@ -146,7 +146,7 @@ try {
     const res = await fetch(`${base}/cheers.js`);
     const cheersJs = await res.text();
     check('声サンプル cheers.js が配信される', res.ok && cheersJs.includes('CHEER_SAMPLES_B64'));
-    for (const name of ['woo', 'yeah', 'skrrr']) {
+    for (const name of ['woo', 'yeah', 'skrrr', 'scratch']) {
       const m = cheersJs.match(new RegExp(`${name}:((?:\\s*'[^']*'\\s*\\+?)+),`));
       const b64 = m ? [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]).join('') : '';
       const buf = Buffer.from(b64, 'base64');
@@ -154,7 +154,11 @@ try {
         buf.length > 5000 && buf.length < 100000 && buf.slice(0, 3).toString('latin1') === 'ID3');
     }
   }
-  check('スクラッチ音生成がある', beatJs.includes('scratchSound'));
+  check('自動スクラッチはCC0サンプル優先・速度調整・master経由（失敗時は合成）',
+    beatJs.includes('playScratchSample') && beatJs.includes('playbackRate')
+    && beatJs.includes('683321') && beatJs.includes('CC0 1.0')
+    && beatJs.includes("kind === 'scratch' && this.playScratchSample(delaySec, durSec)"));
+  check('スクラッチ音生成がある（フォールバック）', beatJs.includes('scratchSound'));
   check('スクラッチはフル版約1.7秒・短い往復8回＋最後の長めの擦り',
     beatJs.includes('SCRATCH_FULL_DUR = 1.7') && beatJs.includes('strokeCount = full ? 8')
     && beatJs.includes('finalDur = full ? 0.45'));

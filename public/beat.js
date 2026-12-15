@@ -402,9 +402,14 @@
     // 実データは cheers.js の window.CHEER_SAMPLES_B64（mp3のbase64埋め込み）。
     // GitHub snapshot pushがバイナリを受け付けないためテキストで公開する。
     static CHEER_SAMPLES = {
-      woo: true,   // 「フォー！」
-      yeah: true,  // 「Yeah!」
-      skrrr: true, // 「skrrr」
+      woo: true,     // 「フォー！」（本人の声）
+      yeah: true,    // 「Yeah!」（本人の声）
+      skrrr: true,   // 「skrrr」（本人の声）
+      // 自動スクラッチ用CC0音源:
+      // "DJ Scratching a record" by florianreichelt
+      // https://freesound.org/people/florianreichelt/sounds/683321/
+      // License: CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/)
+      scratch: true,
     };
 
     static CHEER_SPEECH = {
@@ -445,6 +450,28 @@
       src.buffer = buffer;
       const gain = ctx.createGain();
       gain.gain.value = 0.45; // ピーク-1dBの素材をMCの邪魔にならない音量に
+      src.connect(gain).connect(this.master);
+      src.start(ctx.currentTime + 0.02 + Math.max(0, delaySec));
+      return true;
+    }
+
+    /**
+     * CC0スクラッチサンプルを master 経由で再生（録音ミックスにも入る）。
+     * 素材は約0.6秒。durSec（1拍）に合わせて再生速度を変え、
+     * 開始・MC交代の頭に収める。鳴らせたら true。
+     */
+    playScratchSample(delaySec = 0, durSec = null) {
+      const buffer = this.cheerBuffers.scratch;
+      if (!buffer) { this.preloadCheerSamples(); return false; }
+      const ctx = this.ensureContext();
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      if (durSec && durSec > 0) {
+        // 極端な速度変更で音が壊れないよう 0.7〜1.8倍に制限
+        src.playbackRate.value = Math.min(1.8, Math.max(0.7, buffer.duration / durSec));
+      }
+      const gain = ctx.createGain();
+      gain.gain.value = 0.5;
       src.connect(gain).connect(this.master);
       src.start(ctx.currentTime + 0.02 + Math.max(0, delaySec));
       return true;
@@ -503,6 +530,8 @@
       const ctx = this.ensureContext();
       this.resume();
       const synth = () => this.synthCheer(kind, { delaySec, durSec });
+      // 自動スクラッチはCC0サンプルを優先（読み込み失敗時は合成スクラッチ）
+      if (kind === 'scratch' && this.playScratchSample(delaySec, durSec)) return;
       // 本人の声サンプルがある合いの手はそれを優先（読み込み失敗時は合成）
       if (BeatEngine.CHEER_SAMPLES[kind] && this.playCheerSample(kind, delaySec)) return;
       if (BeatEngine.CHEER_SPEECH[kind] && delaySec <= 0 && !this.recordingMode) this.speakCheer(kind, synth);
