@@ -627,7 +627,8 @@
       const finalDur = full ? 0.45 : total * 0.3;
       const shortSection = total - finalDur;
       const slot = shortSection / strokeCount;
-      const strokeDur = full ? Math.min(0.105, slot * 0.75) : slot * 0.78;
+      // キレ重視: ストロークを短くして間にはっきり無音を作る
+      const strokeDur = full ? Math.min(0.09, slot * 0.62) : slot * 0.64;
 
       // ノイズバッファ（針擦れ・レコードノイズ共用）
       const noiseBuffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * total), ctx.sampleRate);
@@ -643,8 +644,8 @@
       const rumbleLp = ctx.createBiquadFilter(); rumbleLp.type = 'lowpass'; rumbleLp.frequency.value = 180;
       const rumbleGain = ctx.createGain();
       rumbleGain.gain.setValueAtTime(0.001, t);
-      rumbleGain.gain.exponentialRampToValueAtTime(0.065, t + 0.03);
-      rumbleGain.gain.setValueAtTime(0.065, t + total - 0.06);
+      rumbleGain.gain.exponentialRampToValueAtTime(0.04, t + 0.03);
+      rumbleGain.gain.setValueAtTime(0.04, t + total - 0.06);
       rumbleGain.gain.exponentialRampToValueAtTime(0.001, t + total);
       rumble.connect(rumbleLp).connect(rumbleGain).connect(this.master);
       rumble.start(t); rumble.stop(t + total + 0.02);
@@ -662,16 +663,18 @@
       const stroke = (start, length, forward, pitchScale, peak) => {
         const end = start + length;
         const out = ctx.createGain();
-        // クロスフェーダー・ゲート: 3msで開き、途中で一度切って、6msで閉じる
+        // クロスフェーダー・ゲート（キレ重視）: 1msで鋭く開き、途中でほぼ無音まで
+        // 深く切って鋭く開き直し、3msで閉じる。ストローク間は無音がはっきり残る
         const g = out.gain;
-        g.setValueAtTime(0.001, start);
-        g.exponentialRampToValueAtTime(peak, start + 0.003);
+        g.setValueAtTime(0.0005, start);
+        g.exponentialRampToValueAtTime(peak, start + 0.001);
         const chop = start + length * 0.55;
         g.setValueAtTime(peak, chop);
-        g.exponentialRampToValueAtTime(peak * 0.12, chop + 0.004);
-        g.exponentialRampToValueAtTime(peak * 0.85, chop + 0.012);
-        g.setValueAtTime(peak * 0.85, Math.max(chop + 0.012, end - 0.006));
-        g.exponentialRampToValueAtTime(0.001, end);
+        g.exponentialRampToValueAtTime(peak * 0.03, chop + 0.0015);
+        g.setValueAtTime(peak * 0.03, chop + 0.005);
+        g.exponentialRampToValueAtTime(peak * 0.9, chop + 0.0065);
+        g.setValueAtTime(peak * 0.9, Math.max(chop + 0.0065, end - 0.003));
+        g.exponentialRampToValueAtTime(0.0005, end);
         out.connect(this.master);
 
         // 低音の声帯: のこぎり波 120↔300Hz ＋1オクターブ下（60↔150Hz）のサインで厚み
@@ -707,10 +710,10 @@
         }
         // 針擦れノイズ（低めの中域、往復に連動。高域が刺さらないよう控えめに）
         const noise = ctx.createBufferSource(); noise.buffer = noiseBuffer;
-        const noiseBp = ctx.createBiquadFilter(); noiseBp.type = 'bandpass'; noiseBp.Q.value = 1.0;
-        noiseBp.frequency.setValueAtTime(forward ? 1200 : 3000, start);
-        noiseBp.frequency.exponentialRampToValueAtTime(forward ? 3000 : 1200, end);
-        const noiseGain = ctx.createGain(); noiseGain.gain.value = 0.09;
+        const noiseBp = ctx.createBiquadFilter(); noiseBp.type = 'bandpass'; noiseBp.Q.value = 1.8;
+        noiseBp.frequency.setValueAtTime(forward ? 1400 : 3400, start);
+        noiseBp.frequency.exponentialRampToValueAtTime(forward ? 3400 : 1400, end);
+        const noiseGain = ctx.createGain(); noiseGain.gain.value = 0.12;
         noise.connect(noiseBp).connect(noiseGain).connect(out);
         osc.start(start); osc.stop(end + 0.02);
         sub.start(start); sub.stop(end + 0.02);
