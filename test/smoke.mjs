@@ -133,6 +133,27 @@ try {
   check('合いの手ボタンがある（スクラッチボタンは無し）', indexHtml.includes('data-kind="woo"') && indexHtml.includes('フォー！')
     && indexHtml.includes('data-kind="skrrr"') && !indexHtml.includes('data-kind="scratch"'));
   check('合いの手は音声合成＋フォルマント合成', beatJs.includes('speechSynthesis') && beatJs.includes('formantVoice'));
+  check('フォー！/Yeah!/skrrrは本人の声サンプル（base64埋め込み・音声合成なし・master経由）',
+    beatJs.includes('CHEER_SAMPLES_B64') && beatJs.includes('base64ToArrayBuffer')
+    && beatJs.includes('preloadCheerSamples') && !beatJs.includes('cheers/woo.mp3')
+    && beatJs.includes('src.connect(gain).connect(this.master)')
+    && !beatJs.includes("text: 'Woo!'") && !beatJs.includes("text: 'Yeah!'"));
+  check('index.htmlがbeat.jsより前にcheers.jsを読み込む',
+    indexHtml.indexOf('/cheers.js') >= 0
+    && indexHtml.indexOf('/cheers.js') < indexHtml.indexOf('/beat.js'));
+  {
+    // cheers.js（テキスト）が配信され、base64がmp3としてデコードできる
+    const res = await fetch(`${base}/cheers.js`);
+    const cheersJs = await res.text();
+    check('声サンプル cheers.js が配信される', res.ok && cheersJs.includes('CHEER_SAMPLES_B64'));
+    for (const name of ['woo', 'yeah', 'skrrr']) {
+      const m = cheersJs.match(new RegExp(`${name}:((?:\\s*'[^']*'\\s*\\+?)+),`));
+      const b64 = m ? [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]).join('') : '';
+      const buf = Buffer.from(b64, 'base64');
+      check(`声サンプル ${name} のbase64がmp3にデコードできる`,
+        buf.length > 5000 && buf.length < 100000 && buf.slice(0, 3).toString('latin1') === 'ID3');
+    }
+  }
   check('スクラッチ音生成がある', beatJs.includes('scratchSound'));
   check('スクラッチはフル版約1.7秒・短い往復8回＋最後の長めの擦り',
     beatJs.includes('SCRATCH_FULL_DUR = 1.7') && beatJs.includes('strokeCount = full ? 8')

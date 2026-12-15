@@ -53,6 +53,9 @@
       this.customRetryCount = 0;
       this.lastSyncBeat = null;   // デコード完了後に再同期するための控え
       this.lastSyncServerNow = null;
+      // 本人の声の合いの手サンプル（フォー！/Yeah!/skrrr）
+      this.cheerBuffers = {};     // kind -> AudioBuffer
+      this.cheerLoading = null;   // 読み込み中 Promise（多重読み込み防止）
     }
 
     /**
@@ -131,6 +134,7 @@
         src.start(0);
       } catch { /* 無音バッファ失敗は致命的ではない */ }
       this.primeSpeech();
+      this.preloadCheerSamples();
       return this.resume();
     }
 
@@ -394,12 +398,57 @@
      */
     static SCRATCH_FULL_DUR = 1.7; // 合いの手ボタンのフルスクラッチ（約1.7秒）
 
+    // 本人の声サンプルで鳴らす合いの手（音声合成は使わない）。
+    // 実データは cheers.js の window.CHEER_SAMPLES_B64（mp3のbase64埋め込み）。
+    // GitHub snapshot pushがバイナリを受け付けないためテキストで公開する。
+    static CHEER_SAMPLES = {
+      woo: true,   // 「フォー！」
+      yeah: true,  // 「Yeah!」
+      skrrr: true, // 「skrrr」
+    };
+
     static CHEER_SPEECH = {
-      woo:  { text: 'Woo!',   lang: 'en-US', pitch: 1.4, rate: 0.9 },
-      yeah: { text: 'Yeah!',  lang: 'en-US', pitch: 1.2, rate: 1.0 },
       gaya: { text: 'がやー！', lang: 'ja-JP', pitch: 1.3, rate: 1.1 },
       ooh:  { text: 'おおー！', lang: 'ja-JP', pitch: 1.1, rate: 0.9 },
     };
+
+    /** base64文字列をArrayBufferに戻す */
+    static base64ToArrayBuffer(b64) {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    }
+
+    /** 声サンプル（cheers.jsのbase64埋め込み）を事前にデコードしておく（遅延最小化） */
+    preloadCheerSamples() {
+      if (this.cheerLoading) return this.cheerLoading;
+      this.ensureContext();
+      const embedded = (typeof window !== 'undefined' && window.CHEER_SAMPLES_B64) || {};
+      this.cheerLoading = Promise.all(Object.keys(BeatEngine.CHEER_SAMPLES).map(async (kind) => {
+        if (this.cheerBuffers[kind]) return;
+        try {
+          const b64 = embedded[kind];
+          if (!b64) throw new Error(`cheer sample missing: ${kind}`);
+          this.cheerBuffers[kind] = await this.decodeAudioDataCompat(BeatEngine.base64ToArrayBuffer(b64));
+        } catch { /* 失敗時は合成音にフォールバックする */ }
+      })).finally(() => { this.cheerLoading = null; });
+      return this.cheerLoading;
+    }
+
+    /** 声サンプルを master 経由で再生（録音ミックスにも入る）。鳴らせたら true */
+    playCheerSample(kind, delaySec = 0) {
+      const buffer = this.cheerBuffers[kind];
+      if (!buffer) { this.preloadCheerSamples(); return false; }
+      const ctx = this.ensureContext();
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.45; // ピーク-1dBの素材をMCの邪魔にならない音量に
+      src.connect(gain).connect(this.master);
+      src.start(ctx.currentTime + 0.02 + Math.max(0, delaySec));
+      return true;
+    }
 
     /** タップ時に呼ぶ: 音声合成の許可を無音発話で取っておく */
     primeSpeech() {
@@ -454,6 +503,8 @@
       const ctx = this.ensureContext();
       this.resume();
       const synth = () => this.synthCheer(kind, { delaySec, durSec });
+      // 本人の声サンプルがある合いの手はそれを優先（読み込み失敗時は合成）
+      if (BeatEngine.CHEER_SAMPLES[kind] && this.playCheerSample(kind, delaySec)) return;
       if (BeatEngine.CHEER_SPEECH[kind] && delaySec <= 0 && !this.recordingMode) this.speakCheer(kind, synth);
       else synth();
     }
