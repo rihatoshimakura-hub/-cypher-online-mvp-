@@ -252,6 +252,12 @@ try {
   const stylesCss = await (await fetch(`${base}/styles.css`)).text();
   check('hidden属性がCSSのdisplay指定に上書きされない',
     stylesCss.includes('[hidden]') && stylesCss.includes('display:none !important'));
+  check('DJ風背景はCSSのみで操作を邪魔しない',
+    stylesCss.includes('body::before') && stylesCss.includes('repeating-radial-gradient')
+    && stylesCss.includes('body::after') && stylesCss.includes('clip-path:polygon')
+    && stylesCss.includes('pointer-events:none')
+    && stylesCss.includes('prefers-reduced-motion')
+    && !stylesCss.includes('url('));
   check('自分の映像はcameraStreamをタイルに接続して再生する',
     appJs.includes('cameraOn ? cameraStream : null')
     && appJs.includes("setAttribute('playsinline'")
